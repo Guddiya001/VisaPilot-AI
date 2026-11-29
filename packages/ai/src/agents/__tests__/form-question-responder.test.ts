@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   extractApplicationForm,
+  extractGreenhouseApiForm,
+  generatePlaywrightAutoFillPlan,
   type ExtractedFormField,
   type ExtractedApplicationForm,
 } from '@visapilot/crawler';
@@ -365,6 +367,91 @@ describe('Phase 6: Application Form Question Analyzer & Auto-Fill Pipeline', () 
 
     assert.equal(generateCalls, 1, 'Must execute exactly 1 LLM call for all 5 questions');
     assert.equal(results.length, 5);
+  });
+
+  it('5. Radio group extraction, word-boundary Male vs Female match, Relocation/GDPR classification, and Greenhouse JSON extraction', async () => {
+    const html = `
+      <form id="app_form">
+        <fieldset class="question">
+          <legend>Are you willing to relocate to Berlin? <span class="asterisk">*</span></legend>
+          <input type="radio" id="reloc_yes" name="reloc_berlin" value="yes_val" required />
+          <label for="reloc_yes">Yes</label>
+          <input type="radio" id="reloc_no" name="reloc_berlin" value="no_val" />
+          <label for="reloc_no">No</label>
+        </fieldset>
+        <label for="gender_sel">Gender</label>
+        <select id="gender_sel" name="gender_sel">
+          <option value="">-- Select --</option>
+          <option value="f">Female</option>
+          <option value="m">Male</option>
+        </select>
+        <label for="gdpr_chk">I agree to the privacy policy and GDPR data retention</label>
+        <input type="checkbox" id="gdpr_chk" name="gdpr_chk" required />
+        <button type="submit" id="submit_app">Submit</button>
+      </form>
+    `;
+
+    const extracted = extractApplicationForm(html, 'https://job-boards.greenhouse.io/zalando/jobs/999');
+    assert.equal(extracted.submitSelector, '#submit_app');
+
+    const radioField = extracted.fields.find((f) => f.type === 'radio');
+    assert.ok(radioField, 'Radio group should be extracted as single grouped field');
+    assert.equal(radioField.options?.length, 2);
+
+    assert.equal(classifyFormQuestion(radioField.label), 'RELOCATION_MOBILITY');
+    assert.equal(classifyFormQuestion('I agree to the privacy policy and GDPR data retention'), 'CONSENT_OR_LEGAL_ACK');
+
+    const responder = new FormQuestionResponder();
+    const relocAns = await responder.answerDeterministicQuestion({
+      question: radioField.label,
+      category: 'RELOCATION_MOBILITY',
+      fieldType: 'radio',
+      options: radioField.options,
+      candidateProfile: CANDIDATE_PROFILE,
+      jobTargetCountry: 'DE',
+    });
+    assert.equal(relocAns.selectedOptionValue, 'yes_val');
+
+    const genderAns = await responder.answerDeterministicQuestion({
+      question: 'Gender',
+      category: 'DEMOGRAPHIC_EEO',
+      fieldType: 'select',
+      options: [
+        { label: 'Female', value: 'f' },
+        { label: 'Male', value: 'm' },
+      ],
+      candidateProfile: {
+        ...CANDIDATE_PROFILE,
+        eeoPreferences: { gender: 'Male' },
+      },
+      jobTargetCountry: 'DE',
+    });
+    assert.equal(genderAns.selectedOptionValue, 'm', 'Word-boundary match must select Male (m), not Female (f)');
+
+    const plan = generatePlaywrightAutoFillPlan(extracted, {
+      reloc_berlin: 'yes_val',
+      gender_sel: 'm',
+      gdpr_chk: 'Yes',
+    });
+    const radioAction = plan.actions.find((a) => a.fieldId === 'reloc_berlin');
+    assert.ok(radioAction?.selector.includes('value="yes_val"'), 'Playwright radio action must target exact value option');
+    assert.equal(plan.readinessScore, 100);
+    assert.equal(plan.submitSelector, '#submit_app');
+
+    const ghApi = extractGreenhouseApiForm(
+      {
+        questions: [
+          {
+            label: 'LinkedIn Profile',
+            required: false,
+            fields: [{ name: 'job_application[answers][0]', type: 'input_text' }],
+          },
+        ],
+      },
+      'https://boards.greenhouse.io/zalando/jobs/999',
+    );
+    assert.equal(ghApi.atsProvider, 'greenhouse');
+    assert.equal(ghApi.fields.length, 1);
   });
 });
 

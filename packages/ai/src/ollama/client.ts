@@ -1,7 +1,7 @@
 import { config } from '@visapilot/config';
-import { getAIProvider } from '../providers';
-import type { CompletionOptions, ChatMessage } from '../providers/base';
-import { AIProviderType } from '../providers/base';
+import { getAIProvider } from '../providers/index.ts';
+import type { CompletionOptions, ChatMessage } from '../providers/base.ts';
+import { AIProviderType } from '../providers/base.ts';
 
 // Provider-agnostic client that delegates to the configured AI provider
 class AIClient {
@@ -36,7 +36,6 @@ class AIClient {
       ...options,
       model,
     });
-    console.log('Chat response ------------------------:            ', response);
     return response.response;
   }
 

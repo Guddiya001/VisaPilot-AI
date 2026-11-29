@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useTransition } from 'react';
+import React, { useEffect, useState, useTransition } from 'react';
+import { API_BASE, autoApplyApi } from '@/lib/api';
 import {
     AutopilotDashboardData,
     HaltedFieldItem,
@@ -37,6 +38,56 @@ export default function AutopilotClient({ initialData }: AutopilotClientProps) {
     const [saveToMemoryFlags, setSaveToMemoryFlags] = useState<
         Record<string, boolean>
     >({});
+    const [queuedAutoApplyJobs, setQueuedAutoApplyJobs] = useState<any[]>([]);
+    const [queueLoading, setQueueLoading] = useState<boolean>(true);
+
+    const loadQueueJobs = async () => {
+        setQueueLoading(true);
+        const res = await autoApplyApi.list();
+        if (res.success && Array.isArray(res.data)) {
+            setQueuedAutoApplyJobs(res.data);
+        }
+        setQueueLoading(false);
+    };
+
+    useEffect(() => {
+        void loadQueueJobs();
+    }, []);
+
+    async function handleApproveQueueJob(jobId: string) {
+        const res = await autoApplyApi.approve(jobId);
+        if (res.success) {
+            setStatusBanner({
+                type: 'success',
+                message: 'Auto-Apply job approved and dispatched for Playwright runner generation.',
+            });
+            await loadQueueJobs();
+        } else {
+            setStatusBanner({
+                type: 'error',
+                message: res.error || 'Failed to approve auto-apply job.',
+            });
+        }
+    }
+
+    async function handleDownloadQueueScript(jobId: string, label: string) {
+        const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const res = await fetch(`${API_BASE}/auto-apply/${encodeURIComponent(jobId)}/script`, { headers });
+        if (!res.ok) {
+            setStatusBanner({ type: 'error', message: 'Failed to download Playwright runner script.' });
+            return;
+        }
+        const script = await res.text();
+        const blob = new Blob([script], { type: 'text/javascript' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `auto-apply-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.mjs`;
+        a.click();
+        URL.revokeObjectURL(url);
+    }
 
     const { telemetry, haltedFields, qaTemplates, recentAudits, activePersona } =
         initialData;
@@ -409,6 +460,91 @@ export default function AutopilotClient({ initialData }: AutopilotClientProps) {
                                             >
                                                 Lock Fact &amp; Unblock
                                             </button>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                </section>
+
+                {/* SECTION 1.5: Live Backend Auto-Apply Queue */}
+                <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                            <h2 className="text-lg font-semibold text-white">
+                                Live Auto-Apply Execution Queue
+                            </h2>
+                            <p className="text-xs text-slate-400">
+                                Prepared ATS packages ready for supervised Playwright autofill or final human sign-off.
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => void loadQueueJobs()}
+                            className="px-3 py-1.5 text-xs rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                        >
+                            Refresh Queue
+                        </button>
+                    </div>
+
+                    {queueLoading ? (
+                        <p className="text-xs text-slate-400">Loading queued auto-apply jobs...</p>
+                    ) : queuedAutoApplyJobs.length === 0 ? (
+                        <p className="text-xs text-slate-400">
+                            No queued Auto-Apply jobs found for the active session. Prepare any job from the Jobs page and click Queue Auto-Apply.
+                        </p>
+                    ) : (
+                        <div className="space-y-3">
+                            {queuedAutoApplyJobs.map((item) => {
+                                const jobInfo = item.applicationPackage?.job;
+                                const companyName = jobInfo?.company?.name || 'Target Company';
+                                const roleTitle = jobInfo?.title || 'Application Package';
+                                const plan = item.answers?.autofillPlan;
+                                return (
+                                    <div
+                                        key={item.id}
+                                        className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                                    >
+                                        <div className="space-y-1">
+                                            <div className="flex items-center gap-2 flex-wrap">
+                                                <span className="text-sm font-semibold text-white">
+                                                    {companyName} — {roleTitle}
+                                                </span>
+                                                <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                                    {item.status}
+                                                </span>
+                                                {plan?.readinessScore !== undefined && (
+                                                    <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                                        Readiness {plan.readinessScore}%
+                                                    </span>
+                                                )}
+                                            </div>
+                                            {plan?.applyUrl && (
+                                                <p className="text-xs text-slate-400 truncate max-w-2xl">
+                                                    {plan.applyUrl}
+                                                </p>
+                                            )}
+                                        </div>
+                                        <div className="flex items-center gap-2 shrink-0">
+                                            {item.answers?.autofillPlan && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleDownloadQueueScript(item.id, companyName)}
+                                                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-indigo-600 hover:bg-indigo-500 text-white"
+                                                >
+                                                    Download Runner (.mjs)
+                                                </button>
+                                            )}
+                                            {item.status === 'AWAITING_APPROVAL' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void handleApproveQueueJob(item.id)}
+                                                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white"
+                                                >
+                                                    Approve &amp; Prepare
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
                                 );

@@ -335,6 +335,118 @@ export const KNOWN_SPONSORS: readonly KnownSponsorEntry[] = [
     primarySchemes: ['Canada LMIA / Global Talent Stream', 'UK Skilled Worker'],
     confidence: 0.87,
   },
+  {
+    canonicalName: 'SafetyCulture',
+    aliases: ['SafetyCulture', 'Safety Culture'],
+    atsSlugs: ['safetyculture'],
+    hubs: ['au', 'uk'],
+    primarySchemes: ['Australia Subclass 482', 'UK Skilled Worker'],
+    confidence: 0.88,
+  },
+  {
+    canonicalName: 'Culture Amp',
+    aliases: ['Culture Amp', 'CultureAmp'],
+    atsSlugs: ['cultureamp'],
+    hubs: ['au', 'uk'],
+    primarySchemes: ['Australia Subclass 482', 'UK Skilled Worker'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'Rokt',
+    aliases: ['Rokt'],
+    atsSlugs: ['rokt'],
+    hubs: ['au', 'uk', 'sg', 'jp'],
+    primarySchemes: ['Australia Subclass 482', 'UK Skilled Worker', 'Singapore Employment Pass'],
+    confidence: 0.86,
+  },
+  {
+    canonicalName: 'Immutable',
+    aliases: ['Immutable'],
+    atsSlugs: ['immutable'],
+    hubs: ['au'],
+    primarySchemes: ['Australia Subclass 482'],
+    confidence: 0.86,
+  },
+  {
+    canonicalName: 'GoCardless',
+    aliases: ['GoCardless'],
+    atsSlugs: ['gocardless'],
+    hubs: ['uk', 'au'],
+    primarySchemes: ['UK Skilled Worker', 'Australia Subclass 482'],
+    confidence: 0.88,
+  },
+  {
+    canonicalName: 'Synthesia',
+    aliases: ['Synthesia'],
+    atsSlugs: ['synthesia'],
+    hubs: ['uk', 'de'],
+    primarySchemes: ['UK Skilled Worker', 'EU Blue Card'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'SumUp',
+    aliases: ['SumUp'],
+    atsSlugs: ['sumup'],
+    hubs: ['de', 'uk'],
+    primarySchemes: ['EU Blue Card', 'UK Skilled Worker'],
+    confidence: 0.88,
+  },
+  {
+    canonicalName: 'Adjust',
+    aliases: ['Adjust', 'Adjust GmbH'],
+    atsSlugs: ['adjust'],
+    hubs: ['de', 'uk', 'jp', 'sg'],
+    primarySchemes: ['EU Blue Card', 'UK Skilled Worker', 'Japan Highly Skilled Professional / Engineer Visa'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'Taxfix',
+    aliases: ['Taxfix'],
+    atsSlugs: ['taxfix'],
+    hubs: ['de'],
+    primarySchemes: ['EU Blue Card'],
+    confidence: 0.86,
+  },
+  {
+    canonicalName: 'bunq',
+    aliases: ['bunq', 'bunq B.V.'],
+    atsSlugs: ['bunq'],
+    hubs: ['nl', 'de'],
+    primarySchemes: ['NL Highly Skilled Migrant', 'EU Blue Card'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'Backbase',
+    aliases: ['Backbase'],
+    atsSlugs: ['backbase'],
+    hubs: ['nl', 'uk', 'sg', 'au'],
+    primarySchemes: ['NL Highly Skilled Migrant', 'UK Skilled Worker', 'Singapore Employment Pass'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'Workhuman',
+    aliases: ['Workhuman'],
+    atsSlugs: ['workhuman'],
+    hubs: ['ie'],
+    primarySchemes: ['Critical Skills Employment Permit'],
+    confidence: 0.86,
+  },
+  {
+    canonicalName: 'Clio',
+    aliases: ['Clio'],
+    atsSlugs: ['clio'],
+    hubs: ['ca', 'ie', 'au'],
+    primarySchemes: ['Canada LMIA / Global Talent Stream', 'Critical Skills Employment Permit'],
+    confidence: 0.87,
+  },
+  {
+    canonicalName: 'Wolt',
+    aliases: ['Wolt', 'Wolt Oy'],
+    atsSlugs: ['wolt'],
+    hubs: ['se', 'de', 'jp'],
+    primarySchemes: ['EU Blue Card', 'Sweden Work Permit (Migrationsverket)'],
+    confidence: 0.88,
+  },
 ];
 
 export function normalizeCompanyNameKey(raw: string): string {
@@ -535,4 +647,41 @@ export class KnownSponsorRegistry {
 }
 
 export const knownSponsorRegistry = new KnownSponsorRegistry();
+
+/**
+ * Reorders ATS board tokens so companies with active visa-sponsoring offices in
+ * the requested target country/region execute FIRST inside bounded concurrency pools.
+ */
+export function orderBoardsForCountries(
+  boardTokens: readonly string[],
+  countries?: string[],
+): string[] {
+  if (!countries?.length || boardTokens.length <= 1) {
+    return [...boardTokens];
+  }
+
+  const targetCodes = new Set<string>();
+  for (const country of countries) {
+    for (const code of resolveCountryRegionCodes(country, false)) {
+      targetCodes.add(code);
+    }
+  }
+  if (targetCodes.size === 0) {
+    return [...boardTokens];
+  }
+
+  const prioritized: string[] = [];
+  const remaining: string[] = [];
+
+  for (const token of boardTokens) {
+    const match = knownSponsorRegistry.lookup({ atsSlug: token });
+    if (match && match.entry.hubs.some((hub) => targetCodes.has(hub))) {
+      prioritized.push(token);
+    } else {
+      remaining.push(token);
+    }
+  }
+
+  return [...prioritized, ...remaining];
+}
 

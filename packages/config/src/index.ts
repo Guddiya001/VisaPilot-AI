@@ -29,10 +29,11 @@ const envSchema = z.object({
 
   // Ollama
   OLLAMA_BASE_URL: z.string().default('http://localhost:11434'),
-  //OLLAMA_MODEL: z.string().default('gemma3:4b'),minimax-m3:cloud
-  OLLAMA_MODEL: z.string().default('minimax-m3:cloud'),
-  OLLAMA_EMBEDDING_MODEL: z.string().default('nomic-embed-text'),
-  OLLAMA_REQUEST_TIMEOUT: z.coerce.number().default(30000),
+  OLLAMA_MODEL: z.string().default('llama3.2:latest'),
+  OLLAMA_EMBEDDING_MODEL: z.string().default('nomic-embed-text:latest'),
+  OLLAMA_REQUEST_TIMEOUT: z.coerce.number().default(120000),
+  OLLAMA_KEEP_ALIVE: z.string().default('30m'),
+  OLLAMA_NUM_CTX: z.coerce.number().default(4096),
 
   // API
   API_RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),

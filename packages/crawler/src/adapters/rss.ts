@@ -11,6 +11,7 @@ export class RSSAdapter extends BaseCrawlerAdapter {
     'https://jobicy.com/?feed=job_feed',
     'https://nodesk.co/remote-jobs/index.xml',
   ];
+  private includePublicRelocationFeeds: boolean;
   private parser: RssParser;
 
   constructor(config: Partial<Record<string, unknown>> = {}) {
@@ -18,6 +19,7 @@ export class RSSAdapter extends BaseCrawlerAdapter {
       ...config,
       timeout: 8000,
     });
+    this.includePublicRelocationFeeds = Boolean(config.includePublicRelocationFeeds);
     this.parser = new RssParser();
   }
 
@@ -32,6 +34,98 @@ export class RSSAdapter extends BaseCrawlerAdapter {
     }
   }
 
+  private async fetchPublicRelocationFeeds(filters: SearchFilters): Promise<Job[]> {
+    if (!this.includePublicRelocationFeeds) return [];
+    const collected: Job[] = [];
+
+    const tasks = [
+      // Arbeitnow: free European & Germany visa sponsorship public board API
+      (async () => {
+        const { ok, data } = await this.fetchJsonCached<{
+          data?: Array<{
+            slug?: string;
+            company_name?: string;
+            title?: string;
+            description?: string;
+            remote?: boolean;
+            url?: string;
+            tags?: string[];
+            location?: string;
+            created_at?: number;
+          }>;
+        }>('https://www.arbeitnow.com/api/job-board-api', { signal: filters.signal });
+        if (!ok || !Array.isArray(data?.data)) return;
+        for (const item of data.data.slice(0, 80)) {
+          const rawDesc = String(item.description || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+          const location = item.location || (item.remote ? 'Remote Europe' : 'Germany');
+          const normalized = this.normalizeJob({
+            externalId: `arbeitnow-${item.slug || item.url || item.title}`,
+            title: item.title || 'Engineer',
+            companyName: item.company_name || 'European Employer',
+            description: `${rawDesc} Tags: ${(item.tags || []).join(', ')}`,
+            requirements: rawDesc,
+            location,
+            country: this.extractCountry(location),
+            remote: Boolean(item.remote),
+            workMode: item.remote ? WorkMode.REMOTE : WorkMode.HYBRID,
+            type: JobType.FULL_TIME,
+            source: JobSource.RSS,
+            sourceUrl: item.url || '',
+            skills: [...(item.tags || []), ...this.extractSkills(rawDesc)].slice(0, 12),
+            postedAt: item.created_at ? new Date(item.created_at * 1000) : new Date(),
+          });
+          if (this.matchesQueryFilter(normalized, filters.query) && this.matchesCountryFilter(normalized, filters.countries)) {
+            collected.push(normalized);
+          }
+        }
+      })(),
+      // Remotive: free global remote software engineering feed
+      (async () => {
+        const qParam = filters.query ? `&search=${encodeURIComponent(filters.query.split(/\s+or\s+|,/i)[0].trim())}` : '';
+        const { ok, data } = await this.fetchJsonCached<{
+          jobs?: Array<{
+            id?: number;
+            url?: string;
+            title?: string;
+            company_name?: string;
+            candidate_required_location?: string;
+            salary?: string;
+            description?: string;
+            tags?: string[];
+            publication_date?: string;
+          }>;
+        }>(`https://remotive.com/api/remote-jobs?category=software-dev&limit=50${qParam}`, { signal: filters.signal });
+        if (!ok || !Array.isArray(data?.jobs)) return;
+        for (const item of data.jobs) {
+          const rawDesc = String(item.description || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+          const location = item.candidate_required_location || 'Worldwide';
+          const normalized = this.normalizeJob({
+            externalId: `remotive-${item.id || item.url}`,
+            title: item.title || 'Software Engineer',
+            companyName: item.company_name || 'Remote Employer',
+            description: rawDesc,
+            requirements: rawDesc,
+            location,
+            country: this.extractCountry(location),
+            remote: true,
+            workMode: WorkMode.REMOTE,
+            type: JobType.FULL_TIME,
+            source: JobSource.RSS,
+            sourceUrl: item.url || '',
+            skills: [...(item.tags || []), ...this.extractSkills(rawDesc)].slice(0, 12),
+            postedAt: item.publication_date ? new Date(item.publication_date) : new Date(),
+          });
+          if (this.matchesQueryFilter(normalized, filters.query) && this.matchesCountryFilter(normalized, filters.countries)) {
+            collected.push(normalized);
+          }
+        }
+      })(),
+    ];
+
+    await Promise.allSettled(tasks);
+    return collected;
+  }
+
   async *searchJobs(filters: SearchFilters): AsyncGenerator<Job> {
     if (!this.initialized) await this.initialize();
 
@@ -42,57 +136,64 @@ export class RSSAdapter extends BaseCrawlerAdapter {
           'https://jobicy.com/?feed=job_feed',
         ];
 
-    const results = await this.mapWithConcurrency(
-      feedUrls,
-      8,
-      async (feedUrl): Promise<Job[]> => {
-        try {
-          const response = await this.makeRequest(feedUrl);
-          if (!response.ok) return [];
-          const xml = await response.text();
-          const feed = await this.parser.parseString(xml);
+    const [results, publicJobs] = await Promise.all([
+      this.mapWithConcurrency(
+        feedUrls,
+        8,
+        async (feedUrl): Promise<Job[]> => {
+          try {
+            const response = await this.makeRequest(feedUrl, { signal: filters.signal });
+            if (!response.ok) return [];
+            const xml = await response.text();
+            const feed = await this.parser.parseString(xml);
 
-          const validJobs: Job[] = [];
-          for (const item of feed.items || []) {
-            const description = item.content || item.contentSnippet || item.description || '';
-            const lowerDesc = description.toLowerCase();
+            const validJobs: Job[] = [];
+            for (const item of feed.items || []) {
+              const description = item.content || item.contentSnippet || item.description || '';
+              const lowerDesc = description.toLowerCase();
 
-            const normalized = this.normalizeJob({
-              externalId: item.guid || item.link || '',
-              title: item.title || 'Unknown Position',
-              companyName: item.creator || (feed.title ? feed.title.replace(/RSS Feed/i, '').trim() : 'Tech Employer'),
-              description,
-              requirements: description,
-              responsibilities: undefined,
-              location: this.extractLocation(description),
-              country: this.extractCountry(description),
-              remote: lowerDesc.includes('remote') || true,
-              workMode: WorkMode.REMOTE,
-              type: this.extractJobType(description),
-              salaryMin: undefined,
-              salaryMax: undefined,
-              salaryCurrency: undefined,
-              source: JobSource.RSS,
-              sourceUrl: item.link || '',
-              skills: this.extractSkills(description),
-              postedAt: item.pubDate ? new Date(item.pubDate) : new Date(),
-            });
+              const normalized = this.normalizeJob({
+                externalId: item.guid || item.link || '',
+                title: item.title || 'Unknown Position',
+                companyName: item.creator || (feed.title ? feed.title.replace(/RSS Feed/i, '').trim() : 'Tech Employer'),
+                description,
+                requirements: description,
+                responsibilities: undefined,
+                location: this.extractLocation(description),
+                country: this.extractCountry(description),
+                remote: lowerDesc.includes('remote') || true,
+                workMode: WorkMode.REMOTE,
+                type: this.extractJobType(description),
+                salaryMin: undefined,
+                salaryMax: undefined,
+                salaryCurrency: undefined,
+                source: JobSource.RSS,
+                sourceUrl: item.link || '',
+                skills: this.extractSkills(description),
+                postedAt: item.pubDate ? new Date(item.pubDate) : new Date(),
+              });
 
-            if (!this.matchesQueryFilter(normalized, filters.query)) {
-              continue;
+              if (!this.matchesQueryFilter(normalized, filters.query)) {
+                continue;
+              }
+              if (!this.matchesCountryFilter(normalized, filters.countries)) {
+                continue;
+              }
+
+              validJobs.push(normalized);
             }
-            if (!this.matchesCountryFilter(normalized, filters.countries)) {
-              continue;
-            }
-
-            validJobs.push(normalized);
+            return validJobs;
+          } catch {
+            return [];
           }
-          return validJobs;
-        } catch {
-          return [];
-        }
-      },
-    );
+        },
+      ),
+      this.fetchPublicRelocationFeeds(filters),
+    ]);
+
+    for (const job of publicJobs) {
+      yield job;
+    }
 
     for (const result of results) {
       if (result.status === 'fulfilled') {

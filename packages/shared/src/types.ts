@@ -332,6 +332,7 @@ export interface SearchFilters {
   postedWithinDays?: number;
   page?: number;
   limit?: number;
+  signal?: AbortSignal;
 }
 
 // ============ Embedding Types ============

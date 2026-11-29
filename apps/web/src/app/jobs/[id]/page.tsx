@@ -3,8 +3,9 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { ArrowLeft, Clock, Globe, Bookmark, Sparkles, FileText } from 'lucide-react';
+import { ArrowLeft, Clock, Globe, Bookmark, Sparkles, FileText, Zap } from 'lucide-react';
 import { jobsApi } from '@/lib/api';
+import { PrepareAutoApplyModal } from '@/components/PrepareAutoApplyModal';
 
 interface Job {
   id: string;
@@ -57,6 +58,7 @@ export default function JobDetailPage() {
   const [job, setJob] = useState<Job | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [showAutoApply, setShowAutoApply] = useState(false);
 
   useEffect(() => {
     if (!jobId) {
@@ -141,17 +143,17 @@ export default function JobDetailPage() {
             <div className="space-y-6">
               <section className="bg-white rounded-xl border border-gray-100 p-6 shadow-sm">
                 <h3 className="text-xl font-semibold text-gray-900">Job description</h3>
-                <div 
-                  className="mt-4 text-gray-700 prose prose-slate max-w-none prose-a:text-primary-600 hover:prose-a:text-primary-700" 
-                  dangerouslySetInnerHTML={{ __html: unescapeHtml(job.description) }} 
+                <div
+                  className="mt-4 text-gray-700 prose prose-slate max-w-none prose-a:text-primary-600 hover:prose-a:text-primary-700"
+                  dangerouslySetInnerHTML={{ __html: unescapeHtml(job.description) }}
                 />
               </section>
 
               <section className="bg-white rounded-xl border border-gray-100 p-6 shadow-sm">
                 <h3 className="text-xl font-semibold text-gray-900">Requirements</h3>
-                <div 
-                  className="mt-4 text-gray-700 prose prose-slate max-w-none prose-a:text-primary-600 hover:prose-a:text-primary-700" 
-                  dangerouslySetInnerHTML={{ __html: unescapeHtml(job.requirements) }} 
+                <div
+                  className="mt-4 text-gray-700 prose prose-slate max-w-none prose-a:text-primary-600 hover:prose-a:text-primary-700"
+                  dangerouslySetInnerHTML={{ __html: unescapeHtml(job.requirements) }}
                 />
               </section>
 
@@ -159,6 +161,14 @@ export default function JobDetailPage() {
                 <h3 className="text-xl font-semibold text-gray-900">How to apply</h3>
                 <p className="mt-3 text-gray-700">Apply through the original job posting or generate a tailored resume customized for this position.</p>
                 <div className="flex flex-wrap gap-3 mt-4">
+                  <button
+                    type="button"
+                    onClick={() => setShowAutoApply(true)}
+                    className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-emerald-700 transition-all"
+                  >
+                    <Zap className="w-4 h-4" />
+                    Prepare Auto-Apply
+                  </button>
                   <a
                     href={job.sourceUrl}
                     target="_blank"
@@ -218,6 +228,19 @@ export default function JobDetailPage() {
               </div>
             </aside>
           </div>
+          <PrepareAutoApplyModal
+            isOpen={showAutoApply}
+            onClose={() => setShowAutoApply(false)}
+            job={{
+              id: job.id,
+              title: job.title,
+              company: job.company.name,
+              location: job.location,
+              country: job.country,
+              description: job.description,
+              applyUrl: job.sourceUrl,
+            }}
+          />
         </div>
       )}
     </div>

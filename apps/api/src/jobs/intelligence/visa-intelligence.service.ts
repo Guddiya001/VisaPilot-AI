@@ -9,6 +9,7 @@ import { userRepository, jobRepository } from '@visapilot/database';
 import {
   llm,
   extractFastVisaTableBatch,
+  extractAndParseJson,
   type FastVisaTableBatchResult,
 } from '@visapilot/ai';
 import { crawlerService, classifySponsorshipTwoTier } from '@visapilot/crawler';
@@ -240,12 +241,13 @@ Return ONLY valid JSON.
         task: 'fast-extraction',
         prompt,
         temperature: 0.1,
-        maxTokens: 500,
+        maxTokens: 256,
+        jsonMode: true,
+        timeoutMs: 30_000,
       });
 
-      const jsonMatch = result.content.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
+      const parsed = extractAndParseJson<Record<string, unknown>>(result.content);
+      if (parsed && typeof parsed === 'object') {
         return {
           matchScore: Number(parsed.matchScore) || 0,
           skillMatch: Number(parsed.skillMatch) || 0,

@@ -180,6 +180,7 @@ export const aiApi = {
 
   improveResumeScore(params: {
     resumeContent: string;
+    resumeData?: Record<string, unknown>;
     jobTitle?: string;
     companyName?: string;
     jobDescription: string;
@@ -197,6 +198,7 @@ export const aiApi = {
       method: 'POST',
       body: JSON.stringify({
         resumeContent: params.resumeContent,
+        resumeData: params.resumeData,
         jobTitle: params.jobTitle,
         companyName: params.companyName,
         jobDescription: params.jobDescription,
@@ -288,6 +290,111 @@ export const jobsApi = {
 
   getById(id: string) {
     return request<unknown>(`/jobs/${id}`);
+  },
+
+  prepareApplication(
+    jobId: string,
+    payload: {
+      candidateProfile?: Record<string, unknown>;
+      formHtml?: string;
+      applyUrl?: string;
+      jobContext?: {
+        title?: string;
+        company?: string;
+        location?: string;
+        country?: string;
+        description?: string;
+        applyUrl?: string;
+      };
+    },
+  ) {
+    return request<{
+      jobId: string;
+      jobTitle: string;
+      company: string;
+      targetCountry: string;
+      atsProvider: string;
+      readinessScore: number;
+      missingRequiredFields: string[];
+      knockoutWarnings: string[];
+      persona: { id: string; title: string; focus: string };
+      tailoredResumePdfUrl: string;
+      formAnswers: Array<{
+        fieldId: string;
+        domSelector: string;
+        question: string;
+        category: string;
+        suggestedAnswer: string;
+        confidence: number;
+        selectedOptionValue?: string;
+        isKnockoutRisk?: boolean;
+        fieldType: string;
+      }>;
+      autofillPlan: {
+        applyUrl: string;
+        atsProvider: string;
+        actions: Array<{
+          selector: string;
+          fieldId: string;
+          action: 'fill' | 'select' | 'check' | 'upload';
+          value: string;
+          label?: string;
+          required?: boolean;
+          description?: string;
+        }>;
+        submitSelector?: string;
+        requiresHumanReview: boolean;
+        reviewReason?: string;
+        resumePdfPath?: string;
+        totalFields: number;
+        autoFilledCount: number;
+        missingRequiredFields: string[];
+        readinessScore: number;
+      };
+    }>(`/jobs/${encodeURIComponent(jobId || 'custom')}/prepare-application`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+};
+
+export const autoApplyApi = {
+  list() {
+    return request<any[]>('/auto-apply');
+  },
+  queue(packageId: string) {
+    return request<any>(`/auto-apply/${encodeURIComponent(packageId)}/queue`, {
+      method: 'POST',
+    });
+  },
+  prepareAndQueue(payload: {
+    jobId?: string;
+    applyUrl?: string;
+    formHtml?: string;
+    autofillPlan?: Record<string, unknown>;
+    formAnswers?: Record<string, string>;
+    jobContext?: {
+      title?: string;
+      company?: string;
+      location?: string;
+      country?: string;
+      description?: string;
+      applyUrl?: string;
+    };
+  }) {
+    return request<any>('/auto-apply/prepare-and-queue', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getStatus(jobId: string) {
+    return request<any>(`/auto-apply/${encodeURIComponent(jobId)}/status`);
+  },
+  approve(jobId: string, editedAnswers?: Record<string, string>) {
+    return request<any>(`/auto-apply/${encodeURIComponent(jobId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(editedAnswers ? { answers: editedAnswers } : {}),
+    });
   },
 };
 

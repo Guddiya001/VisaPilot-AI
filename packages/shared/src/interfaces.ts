@@ -38,6 +38,10 @@ export interface AICompletionOptions {
   frequencyPenalty?: number;
   presencePenalty?: number;
   stop?: string[];
+  responseSchema?: Record<string, unknown>;
+  jsonMode?: boolean;
+  timeoutMs?: number;
+  numCtx?: number;
 }
 
 // ============ Visa Detection Interface ============

@@ -20,9 +20,9 @@ export const ALLOWED_RESUME_MIME_TYPES = [
 ];
 
 export const OLLAMA_DEFAULT_BASE_URL = 'http://localhost:11434';
-export const OLLAMA_DEFAULT_MODEL = 'qwen3';
-export const OLLAMA_EMBEDDING_MODEL = 'nomic-embed-text';
-export const OLLAMA_REQUEST_TIMEOUT_MS = 30000;
+export const OLLAMA_DEFAULT_MODEL = 'llama3.2:latest';
+export const OLLAMA_EMBEDDING_MODEL = 'nomic-embed-text:latest';
+export const OLLAMA_REQUEST_TIMEOUT_MS = 120000;
 
 export const REDIS_DEFAULT_PORT = 6379;
 export const REDIS_DEFAULT_HOST = 'localhost';

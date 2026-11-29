@@ -24,10 +24,12 @@ import {
   Layers,
   Save,
   Loader2,
+  Zap,
 } from 'lucide-react';
 import Link from 'next/link';
 import { Application, ApplicationStatus, UserResume, InterviewRound } from './types';
 import { applicationsApi, aiApi } from '@/lib/api';
+import { PrepareAutoApplyModal } from '@/components/PrepareAutoApplyModal';
 
 interface ApplicationDetailDrawerProps {
   application: Application | null;
@@ -68,6 +70,7 @@ export function ApplicationDetailDrawer({
   const [rejectionReason, setRejectionReason] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [showAutoApply, setShowAutoApply] = useState(false);
 
   // AI Interview Prep
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
@@ -431,7 +434,7 @@ Candidate`;
               </div>
 
               {/* Resume Quick Attribution Banner */}
-              <div className="p-4 rounded-xl border border-primary-100 bg-primary-50/50 flex items-center justify-between">
+              <div className="p-4 rounded-xl border border-primary-100 bg-primary-50/50 flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-3">
                   <div className="w-9 h-9 rounded-lg bg-primary-100 text-primary-700 flex items-center justify-center font-bold">
                     <FileText className="w-4 h-4" />
@@ -445,12 +448,21 @@ Candidate`;
                     </h4>
                   </div>
                 </div>
-                <button
-                  onClick={() => setActiveTab('resume')}
-                  className="text-xs font-semibold text-primary-700 hover:text-primary-800 bg-white px-3 py-1.5 rounded-lg border border-primary-200 shadow-2xs hover:bg-primary-50 transition-colors"
-                >
-                  Manage Resume →
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAutoApply(true)}
+                    className="text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 rounded-lg flex items-center gap-1 shadow-2xs transition-colors"
+                  >
+                    <Zap className="w-3.5 h-3.5" /> Auto-Apply Prep
+                  </button>
+                  <button
+                    onClick={() => setActiveTab('resume')}
+                    className="text-xs font-semibold text-primary-700 hover:text-primary-800 bg-white px-3 py-1.5 rounded-lg border border-primary-200 shadow-2xs hover:bg-primary-50 transition-colors"
+                  >
+                    Manage Resume →
+                  </button>
+                </div>
               </div>
 
               {/* Job Description Snippet */}
@@ -769,6 +781,19 @@ Candidate`;
           </div>
         </div>
       </div>
+      <PrepareAutoApplyModal
+        isOpen={showAutoApply}
+        onClose={() => setShowAutoApply(false)}
+        job={{
+          id: application.job.id,
+          title: application.job.title,
+          company: companyName,
+          location: application.job.location,
+          description: application.job.description,
+          applyUrl: application.job.url || application.job.sourceUrl,
+        }}
+        onMarkedApplied={() => handleStatusChange('APPLIED')}
+      />
     </div>
   );
 }

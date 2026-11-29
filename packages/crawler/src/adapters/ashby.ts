@@ -1,6 +1,7 @@
 import { JobSource, JobType, WorkMode } from '@visapilot/shared';
 import type { SearchFilters, Job } from '@visapilot/shared';
 import { BaseCrawlerAdapter } from './base.ts';
+import { orderBoardsForCountries } from '../discovery/known-sponsors.ts';
 
 export class AshbyAdapter extends BaseCrawlerAdapter {
   readonly source = JobSource.ASHBY;
@@ -26,15 +27,17 @@ export class AshbyAdapter extends BaseCrawlerAdapter {
   }
 
   async *searchJobs(filters: SearchFilters): AsyncGenerator<Job> {
+    const orderedBoards = orderBoardsForCountries(this.boardTokens, filters.countries);
     const results = await this.mapWithConcurrency(
-      this.boardTokens,
+      orderedBoards,
       8,
       async (boardToken): Promise<Job[]> => {
         const apiUrl = `https://api.ashbyhq.com/posting-api/job-board/${boardToken}`;
         try {
-          const response = await this.makeRequest(apiUrl);
-          if (!response.ok) return [];
-          const data = (await response.json()) as { jobs?: AshbyJob[] };
+          const { ok, data } = await this.fetchJsonCached<{ jobs?: AshbyJob[] }>(apiUrl, {
+            signal: filters.signal,
+          });
+          if (!ok || !data) return [];
           const companyName = boardToken.charAt(0).toUpperCase() + boardToken.slice(1);
 
           const validJobs: Job[] = [];

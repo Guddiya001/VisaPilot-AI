@@ -383,6 +383,30 @@ export const TECH_AND_ROLE_ALIASES: Record<string, string[]> = {
   'frontend': ['front-end', 'ui'],
   'fullstack': ['full-stack', 'full stack'],
   'full-stack': ['fullstack', 'full stack'],
+  'aws': ['amazon web services', 'aws'],
+  'amazon web services': ['aws'],
+  'gcp': ['google cloud', 'google cloud platform'],
+  'google cloud': ['gcp', 'google cloud platform'],
+  'azure': ['microsoft azure'],
+  'docker': ['containers', 'containerization'],
+  'terraform': ['iac', 'infrastructure as code'],
+  'graphql': ['gql'],
+  'grpc': ['protobuf', 'rpc'],
+  'redis': ['elasticache', 'in-memory cache'],
+  'elasticsearch': ['opensearch', 'elastic'],
+  'fastapi': ['fast api'],
+  'nestjs': ['nest.js', 'nest'],
+  'rag': ['retrieval augmented generation', 'retrieval-augmented generation'],
+  'retrieval augmented generation': ['rag'],
+  'mcp': ['model context protocol'],
+  'model context protocol': ['mcp'],
+  'langchain': ['langgraph', 'agent orchestration'],
+  'langgraph': ['langchain', 'agentic'],
+  'pytorch': ['torch'],
+  'tailwind': ['tailwindcss', 'tailwind css'],
+  'tailwindcss': ['tailwind', 'tailwind css'],
+  'java': ['jvm', 'spring boot'],
+  'spring boot': ['spring', 'springboot', 'java'],
 };
 
 export const NON_TECHNICAL_TITLES = [
@@ -395,6 +419,17 @@ export const NON_TECHNICAL_TITLES = [
 const TERM_REGEX_CACHE = new Map<string, RegExp>();
 const ROLE_SYNONYMS_CACHE = new Map<string, string[]>();
 const REGION_CODES_CACHE = new Map<string, string[]>();
+
+const MACRO_REGION_ALL_CODES: Record<string, readonly string[]> = {
+  eu: ['de', 'nl', 'ie', 'se', 'fr', 'pl', 'dk', 'fi'],
+  europe: ['uk', 'de', 'nl', 'ie', 'se', 'ch', 'fr', 'pl', 'dk', 'no', 'fi'],
+  emea: ['uk', 'de', 'nl', 'ie', 'se', 'ch', 'fr', 'pl', 'dk', 'no', 'fi', 'ae'],
+  apac: ['sg', 'au', 'jp', 'nz', 'in'],
+  dach: ['de', 'ch'],
+  benelux: ['nl'],
+  nordics: ['se', 'dk', 'no', 'fi'],
+  nordic: ['se', 'dk', 'no', 'fi'],
+};
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -514,6 +549,13 @@ export function resolveCountryRegionCodes(input: string, includeAmbiguousStateCh
   }
   if (hasExplicitCAProvince && matched.size === 0) {
     matched.add('ca');
+  }
+  if (matched.size === 0) {
+    for (const [macroKey, codes] of Object.entries(MACRO_REGION_ALL_CODES)) {
+      if (buildSafeTermRegex(macroKey).test(lower)) {
+        codes.forEach((c) => matched.add(c));
+      }
+    }
   }
 
   const resolved = Array.from(matched);

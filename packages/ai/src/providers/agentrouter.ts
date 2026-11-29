@@ -15,11 +15,11 @@ import type {
   ChatMessage,
   CompletionResponse,
   EmbeddingResponse,
-} from './base';
-import { AIProviderType } from './base';
-import { llm } from '../ai/llm-service';
-import { MODELS, FALLBACK_CHAIN } from '../ai/models';
-import { getApiKey, AGENTROUTER_BASE_URL } from '../ai/config';
+} from './base.ts';
+import { AIProviderType } from './base.ts';
+import { llm } from '../ai/llm-service.ts';
+import { MODELS, FALLBACK_CHAIN } from '../ai/models.ts';
+import { getApiKey, AGENTROUTER_BASE_URL } from '../ai/config.ts';
 
 export class AgentRouterProvider implements IProvider {
   readonly name = 'AgentRouter';

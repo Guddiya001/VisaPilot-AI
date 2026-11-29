@@ -1,6 +1,6 @@
 import { config } from '@visapilot/config';
-import type { IProvider, CompletionOptions, ChatMessage, CompletionResponse, EmbeddingResponse } from './base';
-import { AIProviderType } from './base';
+import type { IProvider, CompletionOptions, ChatMessage, CompletionResponse, EmbeddingResponse } from './base.ts';
+import { AIProviderType } from './base.ts';
 
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 

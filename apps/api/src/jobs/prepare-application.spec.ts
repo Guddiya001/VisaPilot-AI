@@ -3,6 +3,7 @@ import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
 import { VisaIntelligenceService } from './intelligence/visa-intelligence.service';
 import { jobRepository } from '@visapilot/database';
+import * as aiPkg from '@visapilot/ai';
 import { JobSource, JobType, WorkMode, VisaSponsorshipStatus } from '@visapilot/shared';
 
 declare const jest: any;
@@ -58,6 +59,19 @@ describe('Phase 6: JobsController & JobsService - Prepare Application API', () =
 
   beforeEach(async () => {
     jest.spyOn(jobRepository, 'findById').mockResolvedValue(MOCK_JOB as any);
+    jest.spyOn(aiPkg.llm, 'generate').mockResolvedValue({
+      content: JSON.stringify({
+        answers: [
+          {
+            questionId: 'why_monzo',
+            answer:
+              'I have spent the past several years designing distributed Go and Kafka services, which maps closely to Monzo core banking reliability work.',
+          },
+        ],
+      }),
+      model: 'llama3.2:latest',
+      durationMs: 12,
+    });
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [JobsController],
@@ -142,5 +156,55 @@ describe('Phase 6: JobsController & JobsService - Prepare Application API', () =
     expect(result.success).toBe(true);
     expect(result.data.autofillPlan.requiresHumanReview).toBe(true);
     expect(result.data.autofillPlan.reviewReason).toMatch(/CAPTCHA/i);
+  });
+
+  it('3. prepares application for unpersisted/custom jobContext, infers DE from Berlin, and computes readinessScore', async () => {
+    const result = await controller.prepareApplication('custom', {
+      formHtml: MOCK_FORM_HTML,
+      jobContext: {
+        title: 'Senior Go Platform Engineer',
+        company: 'Zalando SE',
+        location: 'Berlin, Germany',
+        description: 'Build distributed Go microservices on AWS EKS.',
+        applyUrl: 'https://jobs.zalando.com/123',
+      },
+      candidateProfile: {
+        fullName: 'Arjun Sharma',
+        firstName: 'Arjun',
+        lastName: 'Sharma',
+        email: 'arjun@example.com',
+        phone: '+91 98765 43210',
+        currentCity: 'Noida',
+        currentCountry: 'India',
+        currentCountryCode: 'IN',
+        requiresVisaSponsorship: true,
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.data.targetCountry).toBe('DE');
+    expect(result.data.readinessScore).toBe(100);
+    expect(result.data.company).toBe('Zalando SE');
+    expect(result.data.missingRequiredFields).toEqual([]);
+  });
+
+  it('4. succeeds when unauthenticated (@Public route with req.user === undefined)', async () => {
+    const result = await controller.prepareApplication(
+      'custom',
+      {
+        formHtml: MOCK_FORM_HTML,
+        jobContext: {
+          title: 'Senior AI Engineer',
+          company: 'Canva',
+          location: 'Sydney, Australia',
+          applyUrl: 'https://boards.greenhouse.io/canva/jobs/42',
+        },
+      },
+      {} as any,
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.data.targetCountry).toBe('AU');
+    expect(result.data.company).toBe('Canva');
   });
 });

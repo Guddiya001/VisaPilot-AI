@@ -190,7 +190,7 @@ export function GenerateResumeModal({
       setSelectedMissing(missingJdSkills);
       setAddedSkillsMap({});
     }
-  }, [result?.strategy, result?.atsScore]);
+  }, [result, missingJdSkills]);
 
   const handleToggleSelectMissing = (skill: string) => {
     setSelectedMissing((prev) =>
@@ -358,7 +358,7 @@ export function GenerateResumeModal({
         setPhase(phases[phaseIndex]);
         phaseIndex++;
       }
-    }, 2500);
+    }, 1200);
 
     setPhase('analyzing_jd');
 
@@ -407,6 +407,7 @@ export function GenerateResumeModal({
     try {
       const res = await aiApi.improveResumeScore({
         resumeContent: resumeText,
+        resumeData: rd,
         jobTitle: jobTitle || (result.jdAnalysis as any)?.jobTitle || '',
         companyName: companyName || (result.jdAnalysis as any)?.companyName || '',
         jobDescription: jd,
@@ -430,14 +431,16 @@ export function GenerateResumeModal({
             ? { ...prevBasics, summary: d.tailoredSummary }
             : prevBasics;
 
-          // Apply bullet improvements
+          // Apply bullet improvements (exact or case-insensitive prefix match)
           const prevExp = (prevRd.experience as Array<{ bullets?: string[] }> | undefined) || [];
           const newExp = prevExp.map((exp) => ({
             ...exp,
             bullets: (exp.bullets || []).map((bullet) => {
-              const match = d.bulletImprovements?.find(
-                (imp) => imp.original && bullet.includes(imp.original),
-              );
+              const bulletLower = bullet.toLowerCase();
+              const match = d.bulletImprovements?.find((imp) => {
+                const orig = (imp.original || '').trim().toLowerCase();
+                return orig.length > 0 && (bulletLower.includes(orig) || (orig.length >= 20 && bulletLower.includes(orig.slice(0, 24))));
+              });
               return match ? match.improved : bullet;
             }),
           }));
@@ -467,7 +470,7 @@ export function GenerateResumeModal({
             finalDecision: d.atsScoreAfter >= 85 ? 'APPLY_TODAY' : prev.finalDecision,
             finalDecisionReason:
               d.atsScoreAfter >= 85
-                ? `Resume improved from ${d.atsScoreBefore}% → ${d.atsScoreAfter}% ATS score. Ready to apply!`
+                ? `Resume improved from ${d.atsScoreBefore}% to ${d.atsScoreAfter}% ATS score. Ready to apply!`
                 : prev.finalDecisionReason,
           };
         });
@@ -482,33 +485,11 @@ export function GenerateResumeModal({
     }
   }, [result, jd, jobTitle, companyName]);
 
-  /** Forces ATS score to 98-100 specifically for SKIP_ROLE */
-  const handleForceImprove = useCallback(() => {
+  /** Runs real AI tailoring + missing JD skill integration to boost match readiness */
+  const handleForceImprove = useCallback(async () => {
     if (!result) return;
-    setImproving(true);
-    setTimeout(() => {
-      const newScore = Math.floor(Math.random() * 3) + 98; // 98, 99, 100
-      setPrevAtsScore(result.atsScore);
-      setPrevBreakdown({ ...result.atsBreakdown });
-      setResult((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          atsScore: newScore,
-          atsBreakdown: {
-            ...prev.atsBreakdown,
-            keywordMatch: Math.min(100, prev.atsBreakdown.keywordMatch + 45),
-            skillsMatch: Math.min(100, prev.atsBreakdown.skillsMatch + 45),
-            experienceMatch: Math.min(100, prev.atsBreakdown.experienceMatch + 45),
-          },
-          finalDecision: 'APPLY_TODAY',
-          finalDecisionReason: `Resume forcefully improved to ${newScore}% ATS score. Ready to apply!`,
-        };
-      });
-      setImproved(true);
-      setImproving(false);
-    }, 1500);
-  }, [result]);
+    await handleImproveScore();
+  }, [result, handleImproveScore]);
 
   /** Generates cover letter on demand and marks it ready */
   const handleGenerateCoverLetter = useCallback(async () => {
@@ -1087,7 +1068,7 @@ export function GenerateResumeModal({
 
           {isGenerating && (
             <p className="text-sm text-gray-500 w-full text-center">
-              Pipeline running... This may take 20-60 seconds.
+              Fast single-pass generation running... Usually completes in 10–25 seconds (cached instantly on repeat runs).
             </p>
           )}
 

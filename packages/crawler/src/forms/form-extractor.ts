@@ -11,6 +11,7 @@ export type FormFieldType =
 export interface FormFieldOption {
   label: string;
   value: string;
+  selector?: string;
 }
 
 export interface ExtractedFormField {
@@ -29,6 +30,7 @@ export interface ExtractedApplicationForm {
   atsProvider: 'greenhouse' | 'lever' | 'ashby' | 'workday' | 'generic';
   applyUrl: string;
   hasCaptcha: boolean;
+  submitSelector?: string;
   fields: ExtractedFormField[];
 }
 
@@ -89,6 +91,67 @@ function cleanLabelText(rawText: string): string {
     .trim();
 }
 
+function escapeCssAttr(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function buildCssSelector(tagName: string, id: string, name: string): string {
+  if (id) {
+    return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id)
+      ? `#${id}`
+      : `${tagName}[id="${escapeCssAttr(id)}"]`;
+  }
+  return `${tagName}[name="${escapeCssAttr(name)}"]`;
+}
+
+function resolveFieldLabel($: cheerio.CheerioAPI, el: ReturnType<cheerio.CheerioAPI>, id: string, name: string): string {
+  if (id) {
+    const explicitLabel = $(`label[for="${escapeCssAttr(id)}"]`);
+    if (explicitLabel.length > 0) {
+      const txt = cleanLabelText(explicitLabel.first().text());
+      if (txt) return txt;
+    }
+  }
+
+  const ariaLabelledBy = el.attr('aria-labelledby');
+  if (ariaLabelledBy) {
+    const refText = ariaLabelledBy
+      .split(/\s+/)
+      .map((refId) => $(`#${escapeCssAttr(refId)}`).text())
+      .join(' ');
+    const txt = cleanLabelText(refText);
+    if (txt) return txt;
+  }
+
+  const parentLabel = el.closest('label');
+  if (parentLabel.length > 0) {
+    const clone = parentLabel.clone();
+    clone.find('input, select, textarea').remove();
+    const txt = cleanLabelText(clone.text());
+    if (txt) return txt;
+  }
+
+  const container = el.closest('.field, .question, .application-question, .form-group, fieldset');
+  if (container.length > 0) {
+    const labelLike = container.find('legend, label, .label, [data-qa="label"]').first();
+    if (labelLike.length > 0) {
+      const txt = cleanLabelText(labelLike.text());
+      if (txt) return txt;
+    }
+  }
+
+  const fallback = el.attr('placeholder') || el.attr('aria-label') || name || id;
+  return cleanLabelText(fallback.replace(/[_-]+/g, ' '));
+}
+
+function isPlaceholderOption(val: string, text: string): boolean {
+  if (!text || text === '--' || text === '---') return true;
+  if (val === '' && /^(?:[-–\s]*(?:please\s+)?select\b|choose\b|--)/i.test(text)) return true;
+  return /^(?:[-–\s]*(?:please\s+)?select(?:\s+an?\s+option)?|choose\s+(?:one|an?\s+option)|--\s*select\s*--)$/i.test(
+    text,
+  );
+}
+
 /**
  * Parses an ATS job application HTML page and extracts all interactive form fields.
  */
@@ -101,16 +164,14 @@ export function extractApplicationForm(
   const hasCaptcha = detectCaptcha(html);
 
   const fields: ExtractedFormField[] = [];
-  const seenSelectors = new Set<string>();
+  const seenKeys = new Set<string>();
 
-  // 1. Process elements inside form or container
   $('input, select, textarea').each((_, elem) => {
     const el = $(elem);
     const tagName = elem.tagName.toLowerCase();
     const typeAttr = (el.attr('type') || '').toLowerCase();
 
-    // Ignore submit, hidden, and button inputs
-    if (typeAttr === 'submit' || typeAttr === 'hidden' || typeAttr === 'button') {
+    if (typeAttr === 'submit' || typeAttr === 'hidden' || typeAttr === 'button' || typeAttr === 'reset') {
       return;
     }
 
@@ -131,50 +192,60 @@ export function extractApplicationForm(
       fieldType = 'radio';
     }
 
-    // Determine DOM Selector
-    const selector = id ? `#${id}` : `${tagName}[name="${name}"]`;
-    if (seenSelectors.has(selector)) return;
-    seenSelectors.add(selector);
+    // Group radio buttons sharing the same `name` into a single multi-option field
+    if (fieldType === 'radio' && name) {
+      const radioKey = `radio:${name}`;
+      if (seenKeys.has(radioKey)) return;
+      seenKeys.add(radioKey);
 
-    // Extract Label:
-    // a) label[for="id"]
-    // b) closest enclosing label
-    // c) previous sibling label or text in enclosing .field / .question
-    let label = '';
-    if (id) {
-      const explicitLabel = $(`label[for="${id}"]`);
-      if (explicitLabel.length > 0) {
-        label = cleanLabelText(explicitLabel.text());
-      }
+      const groupInputs = $(`input[type="radio"][name="${escapeCssAttr(name)}"]`);
+      const options: FormFieldOption[] = [];
+      let isReq = false;
+
+      groupInputs.each((__, rElem) => {
+        const rEl = $(rElem);
+        const rId = rEl.attr('id') || '';
+        const rVal = rEl.attr('value') || '';
+        const rLabel = resolveFieldLabel($, rEl, rId, rVal || name);
+        if (rEl.attr('required') !== undefined || rEl.attr('aria-required') === 'true') {
+          isReq = true;
+        }
+        options.push({
+          label: rLabel || rVal,
+          value: rVal || rLabel,
+          selector: `input[type="radio"][name="${escapeCssAttr(name)}"][value="${escapeCssAttr(rVal)}"]`,
+        });
+      });
+
+      const container = el.closest('fieldset, .field, .question, .application-question, .form-group');
+      const groupLabelText = cleanLabelText(
+        container.find('legend, .label, > label').first().text() || '',
+      );
+      const groupLabel = groupLabelText || cleanLabelText(name.replace(/[_-]+/g, ' '));
+
+      fields.push({
+        fieldId: name || id,
+        name: name || id,
+        label: groupLabel,
+        type: 'radio',
+        required: isReq || container.find('.asterisk, span:contains("*")').length > 0,
+        options,
+        selector: `input[type="radio"][name="${escapeCssAttr(name)}"]`,
+      });
+      return;
     }
 
-    if (!label) {
-      const parentLabel = el.closest('label');
-      if (parentLabel.length > 0) {
-        label = cleanLabelText(parentLabel.text());
-      }
-    }
+    const selector = buildCssSelector(tagName, id, name);
+    if (seenKeys.has(selector)) return;
+    seenKeys.add(selector);
 
-    if (!label) {
-      const container = el.closest('.field, .question, .application-question, .form-group, div');
-      const containerLabel = container.find('label').first();
-      if (containerLabel.length > 0) {
-        label = cleanLabelText(containerLabel.text());
-      }
-    }
+    const label = resolveFieldLabel($, el, id, name);
 
-    if (!label) {
-      const fallback = el.attr('placeholder') || el.attr('aria-label') || name || id;
-      label = cleanLabelText(fallback.replace(/[_-]+/g, ' '));
-    }
-
-    // Determine Required status:
     const isRequired =
       el.attr('required') !== undefined ||
       el.attr('aria-required') === 'true' ||
-      (id && $(`label[for="${id}"] .asterisk, label[for="${id}"] span:contains("*")`).length > 0);
+      (id && $(`label[for="${escapeCssAttr(id)}"] .asterisk, label[for="${escapeCssAttr(id)}"] span:contains("*")`).length > 0);
 
-    // Extract options for selects and radio groups
     let options: FormFieldOption[] | undefined;
     if (fieldType === 'select') {
       options = [];
@@ -182,8 +253,7 @@ export function extractApplicationForm(
         const optEl = $(opt);
         const val = optEl.attr('value') ?? optEl.text().trim();
         const text = optEl.text().trim();
-        // Skip default placeholder options
-        if (text && text !== '--' && !text.toLowerCase().includes('select')) {
+        if (!isPlaceholderOption(val, text)) {
           options!.push({ label: text, value: val });
         }
       });
@@ -201,10 +271,82 @@ export function extractApplicationForm(
     });
   });
 
+  // Detect submit button selector
+  let submitSelector: string | undefined;
+  const submitBtn = $('button[type="submit"], input[type="submit"], #submit_app').first();
+  if (submitBtn.length > 0) {
+    const btnId = submitBtn.attr('id');
+    const btnName = submitBtn.attr('name');
+    submitSelector = btnId
+      ? buildCssSelector(submitBtn[0].tagName.toLowerCase(), btnId, btnName || '')
+      : `${submitBtn[0].tagName.toLowerCase()}[type="submit"]`;
+  }
+
   return {
     atsProvider,
     applyUrl,
     hasCaptcha,
+    submitSelector,
+    fields,
+  };
+}
+
+/**
+ * Converts a Greenhouse public job JSON response (`?questions=true`) into ExtractedApplicationForm.
+ */
+export function extractGreenhouseApiForm(
+  apiData: {
+    questions?: Array<{
+      label?: string;
+      required?: boolean;
+      fields?: Array<{
+        name?: string;
+        type?: string;
+        values?: Array<{ label?: string; value?: string | number }>;
+      }>;
+    }>;
+  },
+  applyUrl: string,
+): ExtractedApplicationForm {
+  const fields: ExtractedFormField[] = [];
+  for (const q of apiData?.questions || []) {
+    const label = cleanLabelText(q.label || '');
+    for (const f of q.fields || []) {
+      const name = String(f.name || '').trim();
+      if (!name) continue;
+      let fieldType: FormFieldType = 'text';
+      if (f.type === 'textarea') fieldType = 'textarea';
+      else if (f.type === 'multi_value_single_select') fieldType = 'select';
+      else if (f.type === 'multi_value_multi_select') fieldType = 'checkbox';
+      else if (f.type === 'input_file') fieldType = 'file';
+
+      const options = Array.isArray(f.values)
+        ? f.values
+            .filter((v) => v?.label)
+            .map((v) => ({ label: String(v.label), value: String(v.value ?? v.label) }))
+        : undefined;
+
+      fields.push({
+        fieldId: name,
+        name,
+        label: label || cleanLabelText(name.replace(/[_-]+/g, ' ')),
+        type: fieldType,
+        required: Boolean(q.required),
+        options: options && options.length > 0 ? options : undefined,
+        selector: buildCssSelector(
+          fieldType === 'textarea' ? 'textarea' : fieldType === 'select' ? 'select' : 'input',
+          name,
+          name,
+        ),
+      });
+    }
+  }
+
+  return {
+    atsProvider: 'greenhouse',
+    applyUrl,
+    hasCaptcha: false,
+    submitSelector: '#submit_app',
     fields,
   };
 }

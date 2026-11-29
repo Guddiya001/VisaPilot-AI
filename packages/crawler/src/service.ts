@@ -48,6 +48,19 @@ export class CrawlerService {
       'mercari',
       'airwallex',
       'xero',
+      'safetyculture',
+      'cultureamp',
+      'rokt',
+      'immutable',
+      'gocardless',
+      'synthesia',
+      'sumup',
+      'adjust',
+      'taxfix',
+      'bunq',
+      'backbase',
+      'workhuman',
+      'wolt',
       // Big Tech & Cloud
       'cloudflare',
       'datadog',
@@ -94,6 +107,9 @@ export class CrawlerService {
       'grab',
       'cohere',
       'wealthsimple',
+      'clio',
+      'sumup',
+      'wolt',
       'figma',
       'affirm',
       'square',
@@ -114,6 +130,8 @@ export class CrawlerService {
       'revolut',
       'monzo',
       'cohere',
+      'synthesia',
+      'raycast',
       'retool',
       'fly',
       'resend',
@@ -129,13 +147,14 @@ export class CrawlerService {
       new Set([...greenhouseBoards, ...leverBoards, ...ashbyBoards]),
     );
 
-    // RSS feeds — remote & visa-focused worldwide feeds
-    const rss = new RSSAdapter({ baseUrl: '' });
+    // RSS & free international relocation APIs — remote & visa-focused worldwide feeds
+    const rss = new RSSAdapter({ baseUrl: '', includePublicRelocationFeeds: true });
     rss.configureFeeds([
       'https://weworkremotely.com/categories/remote-programming-jobs.rss',
       'https://jobicy.com/?feed=job_feed',
       'https://nodesk.co/remote-jobs/index.xml',
       'https://remoteok.com/remote-jobs.rss',
+      'https://himalayas.app/jobs/rss',
     ]);
 
     const linkedin = new LinkedInAdapter();
@@ -185,9 +204,20 @@ export class CrawlerService {
       activeSources.map(async (source) => {
         const adapter = this.adapters.get(source)!;
         const jobs: CrawledJob[] = [];
+        const adapterController = new AbortController();
+        if (filters.signal) {
+          if (filters.signal.aborted) {
+            adapterController.abort();
+          } else {
+            filters.signal.addEventListener('abort', () => adapterController.abort(), { once: true });
+          }
+        }
 
         const collectJobs = async () => {
-          for await (const job of adapter.searchJobs(filters)) {
+          for await (const job of adapter.searchJobs({
+            ...filters,
+            signal: adapterController.signal,
+          })) {
             jobs.push(this.jobToCrawledJob(job, source));
           }
           return jobs;
@@ -195,10 +225,10 @@ export class CrawlerService {
 
         let timerId: ReturnType<typeof setTimeout> | undefined;
         const timeoutPromise = new Promise<never>((_, reject) => {
-          timerId = setTimeout(
-            () => reject(new Error(`Adapter ${source} timed out after ${ADAPTER_TIMEOUT_MS}ms`)),
-            ADAPTER_TIMEOUT_MS,
-          );
+          timerId = setTimeout(() => {
+            adapterController.abort();
+            reject(new Error(`Adapter ${source} timed out after ${ADAPTER_TIMEOUT_MS}ms`));
+          }, ADAPTER_TIMEOUT_MS);
         });
 
         try {

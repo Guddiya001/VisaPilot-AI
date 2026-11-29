@@ -1,10 +1,11 @@
-import { llm } from '../ai/llm-service';
+import { llm } from '../ai/llm-service.ts';
 import {
   AgentType,
   type IAgent,
   type AgentOutput,
 } from '@visapilot/shared';
 import type { AgentContext } from '../types';
+import { extractAndParseJson } from '../utils/json-parser.ts';
 
 export interface JobSearchIntent {
   intent: 'JOB_SEARCH' | 'OTHER';
@@ -40,26 +41,31 @@ export class SearchAgent implements IAgent {
 
   async process(input: Record<string, unknown>): Promise<AgentOutput> {
     try {
-      const context = input as unknown as AgentContext;
+      const context = input as unknown as AgentContext & { skipLLM?: boolean };
       const query = context.searchQuery || context.jobDescription || '';
 
       console.log(`[SearchAgent] ===== STARTING INTENT EXTRACTION =====`);
       console.log(`[SearchAgent] Original query: "${query}"`);
 
       // Timeout the LLM call to prevent hanging search requests.
-      // If the LLM is slow/offline, fall back to deterministic intent immediately.
-      const INTENT_TIMEOUT_MS = 6_000;
+      // If the LLM is slow/offline or skipLLM is requested for fast search,
+      // fall back to deterministic intent immediately.
+      const INTENT_TIMEOUT_MS = 35_000;
       let intent: JobSearchIntent;
-      try {
-        intent = await Promise.race([
-          this.extractIntent(query, context),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error(`Intent extraction timed out after ${INTENT_TIMEOUT_MS}ms`)), INTENT_TIMEOUT_MS),
-          ),
-        ]);
-      } catch (timeoutOrLLMError) {
-        console.warn(`[SearchAgent] LLM intent extraction failed/timed out: ${timeoutOrLLMError instanceof Error ? timeoutOrLLMError.message : timeoutOrLLMError}. Using deterministic fallback.`);
+      if (context.skipLLM) {
         intent = this.deterministicFallbackIntent(query);
+      } else {
+        try {
+          intent = await Promise.race([
+            this.extractIntent(query, context),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`Intent extraction timed out after ${INTENT_TIMEOUT_MS}ms`)), INTENT_TIMEOUT_MS),
+            ),
+          ]);
+        } catch (timeoutOrLLMError) {
+          console.warn(`[SearchAgent] LLM intent extraction failed/timed out: ${timeoutOrLLMError instanceof Error ? timeoutOrLLMError.message : timeoutOrLLMError}. Using deterministic fallback.`);
+          intent = this.deterministicFallbackIntent(query);
+        }
       }
 
       console.log(`[SearchAgent] Extracted Intent:`, JSON.stringify(intent, null, 2));
@@ -96,116 +102,130 @@ export class SearchAgent implements IAgent {
     const lower = (query || '').toLowerCase();
     const needsVisa =
       lower.includes('h-1b') || lower.includes('h1b') ||
-      lower.includes('visa') || lower.includes('sponsor');
+      lower.includes('visa') || lower.includes('sponsor') ||
+      lower.includes('relocat');
 
     const tools: string[] = ['search_jobs'];
     if (needsVisa) tools.push('validate_visa');
 
-    const parsedItems = query 
-      ? query.split(/\s+or\s+|,/i).map(q => q.trim()).filter(q => q.length > 0)
-      : ['software engineer'];
+    const cleanPhrase = (query || '')
+      .replace(/\b(h.?1.?b|visa|sponsorship|sponsor|immigration|work.?permit|work.?authorization|relocation|jobs?|roles?)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const parsedItems = (cleanPhrase || query || 'software engineer')
+      .split(/\s+or\s+|,/i)
+      .map((q) => q.trim())
+      .filter((q) => q.length > 0);
+
+    const stopWords = new Set(['jobs', 'job', 'roles', 'role', 'with', 'visa', 'sponsorship', 'sponsor', 'h1b', 'h-1b', 'relocation', 'for', 'in', 'and', 'remote']);
+    const skillTokens = Array.from(
+      new Set(
+        (query || '')
+          .split(/[\s,/]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length >= 2 && !stopWords.has(t.toLowerCase())),
+      ),
+    );
+
+    const roleCandidates = parsedItems.filter((item) =>
+      /engineer|developer|architect|scientist|lead|manager|analyst|designer|devops|sre/i.test(item),
+    );
+    const roles = roleCandidates.length > 0 ? roleCandidates : [parsedItems[0] || 'Software Engineer'];
+    const baseRole = roles[0].replace(/\b(in\s+)?(germany|uk|usa|us|canada|netherlands|ireland|australia|india|singapore|remote)\b/gi, '').replace(/\s+/g, ' ').trim() || roles[0];
+
+    const expandedQueries = Array.from(
+      new Set([
+        baseRole,
+        `${baseRole} remote`,
+        needsVisa ? `${baseRole} visa sponsorship` : `${baseRole} relocation package`,
+        ...parsedItems,
+      ].map((q) => q.trim()).filter(Boolean)),
+    ).slice(0, 4);
 
     return {
       intent: 'JOB_SEARCH',
       semanticRequirements: {
-        skills: parsedItems,
-        roles: parsedItems.filter(item => /engineer|developer|architect|scientist|lead|manager|analyst/i.test(item)),
-        locations: ['Worldwide', 'United States', 'Canada', 'United Kingdom', 'Germany', 'Remote'],
+        skills: skillTokens.length > 0 ? skillTokens : parsedItems,
+        roles,
+        locations: [
+          'Worldwide',
+          'United States',
+          'United Kingdom',
+          'Germany',
+          'Netherlands',
+          'Canada',
+          'Ireland',
+          'Australia',
+          'Remote',
+        ],
       },
       hardConstraints: needsVisa
         ? [{ type: 'VISA_SPONSORSHIP', value: 'H-1B', required: true }]
         : [],
       preferences: {},
-      queries: parsedItems,
+      queries: expandedQueries,
       tools,
     };
   }
 
   private async extractIntent(query: string, context: AgentContext): Promise<JobSearchIntent> {
     const filters = context.searchFilters || {};
-    const needsVisa = filters.visaSponsorship ||
-      (query || '').toLowerCase().match(/h.?1.?b|visa|sponsor|immigration|work.?permit|work.?authorization/);
+    const visaFilter = String(filters.visaSponsorship || '');
+    const needsVisa =
+      (Boolean(visaFilter) && visaFilter !== 'DOES_NOT_SPONSOR' && visaFilter !== 'UNKNOWN') ||
+      Boolean((query || '').toLowerCase().match(/h.?1.?b|visa|sponsor|immigration|work.?permit|work.?authorization|relocat/));
 
-    const prompt = `You are an expert job search intent extractor for a worldwide visa-sponsorship job platform.
-Extract structured intent and generate optimized search queries.
-
-CONTEXT:
-User Query: "${query}"
-Filters: ${JSON.stringify(filters)}
-Visa/H1B Needed: ${needsVisa ? 'YES' : 'detect from query'}
-
-RULES:
-1. Always set intent to "JOB_SEARCH" for job search requests.
-2. Generate 4 diverse search queries targeting WORLDWIDE jobs:
-   - At least 2 queries should be PURE tech/role queries WITHOUT any visa keywords (e.g. "React engineer remote", "Python developer"). This is critical because many jobs don't put "visa" in the title but still sponsor.
-   - At least 2 queries should include visa sponsorship or relocation keyword variations.
-   Use multiple H1B/Relocation keyword variants: "H-1B sponsorship", "visa sponsorship", "will sponsor", "sponsorship available",
-   "employment visa", "work authorization", "immigration sponsorship", "H1B transfer", "visa support",
-   "sponsor work visa", "immigration assistance", "relocation package", "international candidates".
-3. If visa sponsorship is requested (or inferred), add "validate_visa" tool and set VISA_SPONSORSHIP hard constraint.
-4. Locations should be worldwide by default: ["Worldwide", "United States", "Canada", "United Kingdom", "Germany", "Australia", "Remote"].
-5. Always include "search_jobs" tool.
-
-EXAMPLE (for "React engineer H1B jobs"):
-{
-  "intent": "JOB_SEARCH",
-  "semanticRequirements": {
-    "skills": ["React", "JavaScript", "TypeScript"],
-    "roles": ["Frontend Engineer", "React Developer", "Software Engineer"],
-    "locations": ["United States", "Canada", "Remote", "Worldwide"],
-    "workMode": ["Remote", "Hybrid"]
-  },
-  "hardConstraints": [{ "type": "VISA_SPONSORSHIP", "value": "H-1B", "required": true }],
-  "preferences": {},
-  "queries": [
-    "React engineer remote",
-    "Frontend developer",
-    "React JavaScript will sponsor immigration",
-    "Software engineer relocation package React"
-  ],
-  "tools": ["search_jobs", "validate_visa"]
-}
-
-Now generate for the actual query. Return ONLY valid JSON, no other text:`;
+    const fallback = this.deterministicFallbackIntent(query);
+    const prompt = `Extract search intent as compact JSON for job query "${query}" (visaNeeded=${needsVisa ? 'true' : 'false'}, filters=${JSON.stringify(filters)}).
+Example JSON format:
+{"intent":"JOB_SEARCH","semanticRequirements":{"skills":["Go","Microservices"],"roles":["Backend Engineer","Go Developer"],"locations":["Germany","Worldwide","Remote"],"workMode":["Remote"]},"hardConstraints":[{"type":"VISA_SPONSORSHIP","value":"Visa Sponsorship","required":true}],"queries":["Go Backend Engineer remote","Go Developer","Go Backend Engineer visa sponsorship","Backend Engineer relocation Germany"],"tools":["search_jobs"${needsVisa ? ',"validate_visa"' : ''}]}
+All "queries" elements MUST be plain search strings.`;
 
     try {
       const result = await llm.generate({
         task: 'search-intent',
         prompt,
+        systemPrompt: 'Return compact valid JSON with string arrays for skills, roles, locations, and queries.',
         temperature: 0.1,
-        maxTokens: 800,
+        maxTokens: 280,
+        jsonMode: true,
+        timeoutMs: 34_000,
       });
 
       const response = result.content;
-      console.log('[SearchAgent] Intent LLM response:', response.slice(0, 300));
+      const parsed = extractAndParseJson<Partial<JobSearchIntent>>(response);
+      if (parsed && parsed.semanticRequirements) {
+        const rawQueries = Array.isArray(parsed.queries) ? parsed.queries : [];
+        const cleanQueries = rawQueries
+          .map((q) => (typeof q === 'string' ? q.trim() : typeof (q as any)?.query === 'string' ? String((q as any).query).trim() : ''))
+          .filter(Boolean);
 
-      // Extract JSON from response (handle markdown code blocks too)
-      const jsonMatch = response.match(/```(?:json)?\s*([\s\S]*?)\s*```/) ||
-                        response.match(/(\{[\s\S]*\})/);
-      const jsonStr = jsonMatch ? (jsonMatch[1] || jsonMatch[0]).trim() : '';
-
-      if (jsonStr) {
-        const parsed = JSON.parse(jsonStr);
-        // Ensure worldwide locations if none specified
+        const rawSkills = Array.isArray(parsed.semanticRequirements?.skills)
+          ? parsed.semanticRequirements.skills.map(String).filter(Boolean)
+          : [];
+        const rawRoles = Array.isArray(parsed.semanticRequirements?.roles)
+          ? parsed.semanticRequirements.roles.map(String).filter(Boolean)
+          : [];
         const locations = parsed.semanticRequirements?.locations?.length
-          ? parsed.semanticRequirements.locations
-          : ['Worldwide', 'United States', 'Canada', 'United Kingdom', 'Germany', 'Remote'];
+          ? parsed.semanticRequirements.locations.map(String).filter(Boolean)
+          : fallback.semanticRequirements.locations;
 
         return {
           intent: parsed.intent || 'JOB_SEARCH',
           semanticRequirements: {
-            skills: parsed.semanticRequirements?.skills || [],
-            roles: parsed.semanticRequirements?.roles || [],
+            skills: rawSkills.length > 0 ? rawSkills : fallback.semanticRequirements.skills,
+            roles: rawRoles.length > 0 ? rawRoles : fallback.semanticRequirements.roles,
             locations,
             seniority: parsed.semanticRequirements?.seniority,
             technologies: parsed.semanticRequirements?.technologies,
             industries: parsed.semanticRequirements?.industries,
             workMode: parsed.semanticRequirements?.workMode,
           },
-          hardConstraints: parsed.hardConstraints || [],
+          hardConstraints: parsed.hardConstraints?.length ? parsed.hardConstraints : fallback.hardConstraints,
           preferences: parsed.preferences || {},
-          queries: parsed.queries?.length > 0 ? parsed.queries : [query],
-          tools: parsed.tools || ['search_jobs'],
+          queries: cleanQueries.length > 0 ? cleanQueries.slice(0, 6) : fallback.queries,
+          tools: parsed.tools?.length ? parsed.tools : fallback.tools,
         };
       }
     } catch (e) {
@@ -213,6 +233,6 @@ Now generate for the actual query. Return ONLY valid JSON, no other text:`;
     }
 
     // Fallback: deterministic intent if LLM response fails to parse
-    return this.deterministicFallbackIntent(query);
+    return fallback;
   }
 }

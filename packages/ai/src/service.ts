@@ -1,8 +1,8 @@
 import { ollamaClient } from './ollama/client';
 import { embeddingService } from './ollama/embeddings';
 import type { IAIService, AICompletionOptions } from '@visapilot/shared';
-import type { CompletionOptions } from './providers/base';
 import { config } from '@visapilot/config';
+import { extractAndParseJson } from './utils/json-parser';
 
 export class AIService implements IAIService {
   async generateEmbedding(text: string): Promise<number[]> {
@@ -21,6 +21,10 @@ export class AIService implements IAIService {
       frequencyPenalty: options.frequencyPenalty,
       presencePenalty: options.presencePenalty,
       stop: options.stop,
+      responseSchema: options.responseSchema,
+      jsonMode: options.jsonMode,
+      timeoutMs: options.timeoutMs,
+      numCtx: options.numCtx,
     });
   }
 
@@ -36,6 +40,10 @@ export class AIService implements IAIService {
       frequencyPenalty: options.frequencyPenalty,
       presencePenalty: options.presencePenalty,
       stop: options.stop,
+      responseSchema: options.responseSchema,
+      jsonMode: options.jsonMode,
+      timeoutMs: options.timeoutMs,
+      numCtx: options.numCtx,
     });
   }
 
@@ -77,15 +85,11 @@ Return ONLY valid JSON without any additional text:`;
     const response = await this.generateCompletion(prompt, {
       temperature: 0.1,
       maxTokens: 1000,
+      jsonMode: true,
     });
 
     try {
-      // Try to extract JSON from the response
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        return JSON.parse(jsonMatch[0]) as Record<string, unknown>;
-      }
-      return JSON.parse(response) as Record<string, unknown>;
+      return extractAndParseJson<Record<string, unknown>>(response);
     } catch {
       return {
         skills: [],

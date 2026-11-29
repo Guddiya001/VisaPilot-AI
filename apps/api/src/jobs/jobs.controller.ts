@@ -5,6 +5,7 @@ import {
   Param,
   Query,
   Body,
+  Req,
   HttpCode,
   HttpStatus,
   Sse,
@@ -158,12 +159,25 @@ export class JobsController {
     @Param('id') jobId: string,
     @Body()
     body?: {
+      userId?: string;
       candidateProfile?: any;
       formHtml?: string;
       applyUrl?: string;
+      jobContext?: {
+        title?: string;
+        company?: string;
+        location?: string;
+        country?: string;
+        description?: string;
+        applyUrl?: string;
+      };
     },
+    @Req() req?: { user?: { userId?: string } },
   ) {
-    return this.jobsService.prepareApplication(jobId, body);
+    return this.jobsService.prepareApplication(jobId, {
+      ...body,
+      userId: body?.userId || req?.user?.userId,
+    });
   }
 }
 

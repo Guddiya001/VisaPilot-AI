@@ -33,4 +33,13 @@ export { buildResumeAnalysisMessages, buildResumeGenerationMessages, buildKeywor
 export { buildInterviewAnswerMessages, buildBehavioralAnswerMessages, buildInterviewFeedbackMessages } from './ai/prompts/interview';
 export { buildCodingMessages, buildArchitectureMessages } from './ai/prompts/coding';
 export { AgentRouterError, isTransientError, isHardError, withRetry } from './ai/retry';
+export {
+  extractAndParseJson,
+  normalizeJsonSchemaForOllama,
+  resolveOllamaModelName,
+} from './utils/json-parser';
+export {
+  sanitizeHumanResumeText,
+  sanitizeResumeBullets,
+} from './utils/resume-sanitizer';
 

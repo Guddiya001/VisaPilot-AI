@@ -31,8 +31,8 @@ RUN pnpm install --frozen-lockfile
 # Generate Prisma client
 RUN pnpm --filter @visapilot/database db:generate
 
-# Build
-RUN pnpm build
+# Build Worker and its workspace dependencies
+RUN pnpm --filter @visapilot/worker... build
 
 # Deploy worker app
 RUN pnpm deploy --filter @visapilot/worker --prod /deploy

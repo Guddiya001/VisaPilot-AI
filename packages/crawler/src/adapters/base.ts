@@ -19,6 +19,9 @@ export abstract class BaseCrawlerAdapter implements ICrawlerAdapter {
   protected config: CrawlerAdapterConfig;
   protected initialized = false;
 
+  private static readonly boardJsonCache = new Map<string, { data: unknown; expiresAt: number }>();
+  private static readonly BOARD_CACHE_TTL_MS = 5 * 60 * 1000;
+
   constructor(source: JobSource, config: Partial<CrawlerAdapterConfig>) {
     this.config = {
       source,
@@ -43,14 +46,57 @@ export abstract class BaseCrawlerAdapter implements ICrawlerAdapter {
     return true;
   }
 
+  protected async fetchJsonCached<T>(
+    url: string,
+    options: RequestInit = {},
+  ): Promise<{ ok: boolean; status: number; data: T | null }> {
+    const cacheEnabled = process.env.NODE_ENV !== 'test' && process.env.DISABLE_CRAWLER_CACHE !== 'true';
+    const now = Date.now();
+    if (cacheEnabled) {
+      const hit = BaseCrawlerAdapter.boardJsonCache.get(url);
+      if (hit && hit.expiresAt > now) {
+        return { ok: true, status: 200, data: hit.data as T };
+      }
+    }
+
+    const response = await this.makeRequest(url, options);
+    if (!response.ok) {
+      return { ok: false, status: response.status, data: null };
+    }
+
+    const data = (await response.json()) as T;
+    if (cacheEnabled) {
+      if (BaseCrawlerAdapter.boardJsonCache.size >= 160) {
+        const oldestKey = BaseCrawlerAdapter.boardJsonCache.keys().next().value;
+        if (oldestKey) BaseCrawlerAdapter.boardJsonCache.delete(oldestKey);
+      }
+      BaseCrawlerAdapter.boardJsonCache.set(url, {
+        data,
+        expiresAt: now + BaseCrawlerAdapter.BOARD_CACHE_TTL_MS,
+      });
+    }
+    return { ok: true, status: response.status, data };
+  }
+
   protected async makeRequest(url: string, options: RequestInit = {}): Promise<Response> {
     let lastError: Error | null = null;
+    const externalSignal = options.signal as AbortSignal | undefined;
 
     for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
+      if (externalSignal?.aborted) {
+        throw new Error('Request aborted');
+      }
+
+      const timeoutSignal = AbortSignal.timeout(this.config.timeout);
+      const signal =
+        externalSignal && typeof (AbortSignal as any).any === 'function'
+          ? (AbortSignal as any).any([externalSignal, timeoutSignal])
+          : externalSignal || timeoutSignal;
+
       try {
         const response = await fetch(url, {
           ...options,
-          signal: AbortSignal.timeout(this.config.timeout),
+          signal,
           headers: {
             'Content-Type': 'application/json',
             'User-Agent': 'VisaPilot-AI/1.0',
@@ -79,6 +125,9 @@ export abstract class BaseCrawlerAdapter implements ICrawlerAdapter {
 
         lastError = new Error(`HTTP ${response.status}: ${response.statusText}`);
       } catch (error) {
+        if (externalSignal?.aborted) {
+          throw error instanceof Error ? error : new Error('Request aborted');
+        }
         lastError = error instanceof Error ? error : new Error('Unknown error');
         if (attempt < this.config.maxRetries - 1) {
           const delay = Math.pow(2, attempt) * 1000;
@@ -177,7 +226,7 @@ export abstract class BaseCrawlerAdapter implements ICrawlerAdapter {
     return countries.some((fc) => {
       const fcl = fc.trim().toLowerCase();
       if (!fcl) return false;
-      if (fcl === 'all' || fcl === 'worldwide' || fcl === 'global') return true;
+      if (fcl === 'all' || fcl === 'worldwide' || fcl === 'global' || fcl === 'relocation' || fcl === 'international relocation') return true;
       if (fcl === 'remote') {
         return job.remote === true || /\bremote\b/i.test(location);
       }

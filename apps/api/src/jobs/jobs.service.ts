@@ -1,4 +1,5 @@
 import { Inject, Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { config } from '@visapilot/config';
 import { JobSource, VisaSponsorshipStatus, WorkMode, JobType } from '@visapilot/shared';
 import {
   SearchAgent,
@@ -17,6 +18,7 @@ import {
   classifySponsorshipTwoTier,
   scoreJobTokenizedRelevance,
   extractApplicationForm,
+  extractGreenhouseApiForm,
   generatePlaywrightAutoFillPlan,
   type ExtractedApplicationForm,
   type ExtractedFormField,
@@ -44,6 +46,13 @@ interface SearchParams {
 @Injectable()
 export class JobsService {
   private readonly logger = new Logger(JobsService.name);
+  private readonly intentCache = new Map<string, { intent: Record<string, any>; ts: number }>();
+  private readonly searchResponseCache = new Map<
+    string,
+    { payload: Awaited<ReturnType<JobsService['_doSearch']>>; ts: number }
+  >();
+  private static readonly INTENT_CACHE_TTL_MS = 15 * 60 * 1000;
+  private static readonly SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 
   constructor(
     @Inject('SearchAgent') private readonly searchAgent: SearchAgent,
@@ -54,18 +63,45 @@ export class JobsService {
     this.logger.log(`[JobsService] Starting search for: "${params.query}"`);
     this.logger.log('JOB_SEARCH_STARTED');
 
-    // 60-second hard ceiling; cleared in finally so no dangling timer remains
-    const SEARCH_TIMEOUT_MS = 60_000;
+    const cacheEnabled = process.env.NODE_ENV !== 'test';
+    const searchCacheKey = JSON.stringify({
+      q: (params.query || '').trim().toLowerCase(),
+      c: (params.country || '').trim().toLowerCase(),
+      r: Boolean(params.remote),
+      v: params.visaSponsorship || '',
+      p: Math.max(1, params.page || 1),
+      l: Math.max(1, params.limit || 20),
+    });
+
+    if (cacheEnabled) {
+      const cached = this.searchResponseCache.get(searchCacheKey);
+      if (cached && Date.now() - cached.ts < JobsService.SEARCH_CACHE_TTL_MS) {
+        this.logger.log(`[JobsService] Returning cached search response (${searchCacheKey})`);
+        return cached.payload;
+      }
+    }
+
+    // Outer safety ceiling; inner stages track remaining deadline so they fall back gracefully first
+    const SEARCH_TIMEOUT_MS = 75_000;
+    const deadlineMs = Date.now() + SEARCH_TIMEOUT_MS;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(
-        () => reject(new Error('Search timeout: exceeded 60 seconds')),
+        () => reject(new Error('Search timeout: exceeded 75 seconds')),
         SEARCH_TIMEOUT_MS,
       );
     });
 
     try {
-      return await Promise.race([this._doSearch(params), timeoutPromise]);
+      const result = await Promise.race([this._doSearch(params, deadlineMs), timeoutPromise]);
+      if (cacheEnabled && result?.success && (result.jobs?.length || 0) > 0) {
+        if (this.searchResponseCache.size >= 80) {
+          const oldestKey = this.searchResponseCache.keys().next().value;
+          if (oldestKey) this.searchResponseCache.delete(oldestKey);
+        }
+        this.searchResponseCache.set(searchCacheKey, { payload: result, ts: Date.now() });
+      }
+      return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(`[JobsService] Search failed: ${msg}`);
@@ -88,22 +124,32 @@ export class JobsService {
       query: rawQuery || 'Software Engineer',
       country: params.country || 'all',
     });
-    const requiresVisa = Boolean(
-      params.visaSponsorship ||
-        /\b(h.?1.?b|visa|sponsor|immigration|work.?permit|work.?authorization|blue.?card|skilled.?worker|kennismigrant|relocat)/i.test(
-          rawQuery,
-        ),
-    );
+    const explicitVisaRequired =
+      Boolean(params.visaSponsorship) &&
+      params.visaSponsorship !== VisaSponsorshipStatus.DOES_NOT_SPONSOR &&
+      params.visaSponsorship !== VisaSponsorshipStatus.UNKNOWN;
+    const queryRequiresVisa =
+      /\b(h.?1.?b|visa|sponsor|immigration|work.?permit|work.?authorization|blue.?card|skilled.?worker|kennismigrant|relocat)/i.test(
+        rawQuery,
+      );
+    const requiresVisa = explicitVisaRequired || queryRequiresVisa;
 
     const tools = ['search_jobs'];
     if (requiresVisa) tools.push('validate_visa');
     if (params.userId) tools.push('rank_jobs');
 
+    const extractedSkills = rawQuery
+      ? rawQuery.split(/\s+or\s+|,/i).map((s) => s.trim()).filter(Boolean)
+      : [];
+
     const intent = {
       intent: 'JOB_SEARCH' as const,
+      originalQuery: rawQuery,
+      enrichedQuery: expanded.queryStrings[0] || expanded.roleSynonyms.join(' OR '),
+      keywords: Array.from(new Set([...extractedSkills, ...expanded.roleSynonyms.slice(0, 4)])),
       semanticRequirements: {
         roles: expanded.roleSynonyms,
-        skills: rawQuery ? rawQuery.split(/\s+or\s+|,/i).map((s) => s.trim()).filter(Boolean) : [],
+        skills: extractedSkills,
         locations: params.country ? [params.country] : expanded.regions,
         workMode: params.remote ? ['Remote'] : [],
       },
@@ -119,7 +165,31 @@ export class JobsService {
     return { expanded, requiresVisa, intent };
   }
 
-  private fireBackgroundIntentExtraction(params: SearchParams): void {
+  private getIntentCacheKey(params: SearchParams): string {
+    return JSON.stringify({
+      q: (params.query || '').trim().toLowerCase(),
+      c: (params.country || '').trim().toLowerCase(),
+      r: Boolean(params.remote),
+      v: params.visaSponsorship || '',
+    });
+  }
+
+  private getCachedIntent(cacheKey: string): Record<string, any> | null {
+    const entry = this.intentCache.get(cacheKey);
+    if (!entry) return null;
+    if (Date.now() - entry.ts > JobsService.INTENT_CACHE_TTL_MS) {
+      this.intentCache.delete(cacheKey);
+      return null;
+    }
+    return entry.intent;
+  }
+
+  private startBackgroundIntentExtraction(params: SearchParams, cacheKey: string): Promise<Record<string, any> | null> {
+    const cached = this.getCachedIntent(cacheKey);
+    if (cached) return Promise.resolve(cached);
+
+    const isLocalProvider = (process.env.AI_PROVIDER || config.AI_PROVIDER) === 'local';
+
     try {
       const result = this.searchAgent?.process?.({
         searchQuery: params.query,
@@ -128,13 +198,69 @@ export class JobsService {
           remote: params.remote,
           visaSponsorship: params.visaSponsorship,
         },
+        skipLLM: isLocalProvider,
       });
-      if (result && typeof (result as Promise<unknown>).catch === 'function') {
-        void (result as Promise<unknown>).catch(() => {});
+      if (!result || typeof (result as Promise<unknown>).then !== 'function') {
+        return Promise.resolve(null);
       }
+
+      return (result as Promise<any>)
+        .then((res) => {
+          const agentIntent = res?.success ? res?.data?.intent : null;
+          if (agentIntent) {
+            if (this.intentCache.size >= 100) {
+              const firstKey = this.intentCache.keys().next().value;
+              if (firstKey) this.intentCache.delete(firstKey);
+            }
+            this.intentCache.set(cacheKey, { intent: agentIntent, ts: Date.now() });
+          }
+          return agentIntent || null;
+        })
+        .catch(() => null);
     } catch {
-      // Non-blocking background enrichment
+      return Promise.resolve(null);
     }
+  }
+
+  private mergeEnrichedIntent(
+    baseIntent: Record<string, any>,
+    agentIntent: Record<string, any> | null,
+  ): Record<string, any> {
+    if (!agentIntent) return baseIntent;
+    const skills = Array.from(
+      new Set([
+        ...(baseIntent.semanticRequirements?.skills || []),
+        ...(agentIntent.semanticRequirements?.skills || []),
+      ]),
+    );
+    const roles = Array.from(
+      new Set([
+        ...(agentIntent.semanticRequirements?.roles || []),
+        ...(baseIntent.semanticRequirements?.roles || []),
+      ]),
+    );
+    const queries = Array.from(
+      new Set([...(agentIntent.queries || []), ...(baseIntent.queries || [])]),
+    );
+
+    return {
+      ...baseIntent,
+      enrichedQuery: agentIntent.queries?.[0] || baseIntent.enrichedQuery,
+      keywords: Array.from(new Set([...(skills || []), ...(roles.slice(0, 4) || [])])),
+      queries,
+      semanticRequirements: {
+        ...baseIntent.semanticRequirements,
+        skills,
+        roles,
+        locations: agentIntent.semanticRequirements?.locations?.length
+          ? agentIntent.semanticRequirements.locations
+          : baseIntent.semanticRequirements?.locations,
+        workMode: agentIntent.semanticRequirements?.workMode?.length
+          ? agentIntent.semanticRequirements.workMode
+          : baseIntent.semanticRequirements?.workMode,
+      },
+      tools: Array.from(new Set([...(baseIntent.tools || []), ...(agentIntent.tools || [])])),
+    };
   }
 
   private async loadCompanyPolicies(companyNames: string[]): Promise<Map<string, string>> {
@@ -234,12 +360,23 @@ export class JobsService {
     }
   }
 
-  private async _doSearch(params: SearchParams) {
-    // 1. Deterministic sub-millisecond query expansion (no 6s SearchAgent block on hot path)
-    const { expanded, requiresVisa, intent } = this.buildDeterministicIntent(params);
-    this.fireBackgroundIntentExtraction(params);
+  private async _doSearch(params: SearchParams, deadlineMs = Date.now() + 75_000) {
+    // 1. Deterministic sub-millisecond query expansion + concurrent SearchAgent enrichment
+    const { expanded, requiresVisa, intent: baseIntent } = this.buildDeterministicIntent(params);
+    const cacheKey = this.getIntentCacheKey(params);
+    const cachedIntent = this.getCachedIntent(cacheKey);
+    let resolvedAgentIntent: Record<string, any> | null = cachedIntent;
+    const backgroundIntentPromise = cachedIntent
+      ? Promise.resolve(cachedIntent)
+      : this.startBackgroundIntentExtraction(params, cacheKey).then((res) => {
+          if (res) resolvedAgentIntent = res;
+          return res;
+        });
 
-    const expandedSearchQuery = expanded.roleSynonyms.join(' OR ');
+    const intent = this.mergeEnrichedIntent(baseIntent, resolvedAgentIntent);
+    const expandedSearchQuery = (
+      intent.semanticRequirements?.roles?.length ? intent.semanticRequirements.roles : expanded.roleSynonyms
+    ).join(' OR ');
     const userSpecifiedCountry = params.country ? [params.country] : undefined;
     const visaSponsorshipFilter = requiresVisa
       ? VisaSponsorshipStatus.SPONSORS
@@ -248,7 +385,12 @@ export class JobsService {
     this.logger.log(`WEB_SEARCH_STARTED`);
     this.logger.log(`[JobsService] Executing external search with expanded query: "${expandedSearchQuery}"`);
 
+    const page = Math.max(1, params.page || 1);
+    const limit = Math.max(1, params.limit || 20);
+    const fetchLimit = Math.max(page * limit, 30);
+
     let fetchedJobs: any[] = [];
+    let searchSource: 'WEB' | 'DATABASE' = 'WEB';
     try {
       const result = await crawlerService.searchJobs({
         query: expandedSearchQuery,
@@ -256,7 +398,7 @@ export class JobsService {
         remote: params.remote,
         visaSponsorship: visaSponsorshipFilter,
         skills: intent.semanticRequirements.skills,
-        limit: Math.max(params.limit || 20, 30),
+        limit: fetchLimit,
       });
 
       if (result?.jobs) {
@@ -268,16 +410,40 @@ export class JobsService {
       this.logger.error(`Crawler search failed:`, err);
     }
 
+    // Harvest SearchAgent result if it finished during crawler search (0ms extra wait)
+    await Promise.race([backgroundIntentPromise, Promise.resolve(null)]);
+    const finalIntent = this.mergeEnrichedIntent(baseIntent, resolvedAgentIntent);
+
+    // Database fallback if external crawlers yielded 0 jobs
+    if (fetchedJobs.length === 0 && typeof jobRepository?.search === 'function') {
+      try {
+        const dbResult = await jobRepository.search({
+          query: params.query,
+          countries: params.country ? [params.country] : undefined,
+          remote: params.remote,
+          visaSponsorship: visaSponsorshipFilter,
+          page,
+          limit,
+        });
+        if (dbResult?.data?.length) {
+          fetchedJobs.push(...dbResult.data);
+          searchSource = 'DATABASE';
+        }
+      } catch (dbErr) {
+        this.logger.warn(`Database fallback search failed: ${dbErr instanceof Error ? dbErr.message : dbErr}`);
+      }
+    }
+
     // 2. Deduplicate fetched jobs in memory
     const uniqueJobsMap = new Map<string, any>();
     for (const job of fetchedJobs) {
-      const key = job.externalId || `${job.companyName || ''}-${job.title || ''}-${job.location || ''}`;
+      const key = job.externalId || `${job.companyName || job.company?.name || ''}-${job.title || ''}-${job.location || ''}`;
       if (!uniqueJobsMap.has(key)) {
         uniqueJobsMap.set(key, job);
       }
     }
     fetchedJobs = Array.from(uniqueJobsMap.values());
-    this.logger.log(`[JobsService] External search yielded ${fetchedJobs.length} unique jobs.`);
+    this.logger.log(`[JobsService] Search yielded ${fetchedJobs.length} unique jobs (source=${searchSource}).`);
 
     if (fetchedJobs.length === 0) {
       return {
@@ -288,14 +454,14 @@ export class JobsService {
         visaMarkdownTable: renderVisaMarkdownTable([]),
         meta: {
           total: 0,
-          page: params.page,
-          limit: params.limit,
+          page,
+          limit,
           totalPages: 1,
           hasNextPage: false,
           hasPreviousPage: false,
-          source: 'WEB',
-          intent,
-          expandedQueries: expanded.queryStrings,
+          source: searchSource,
+          intent: finalIntent,
+          expandedQueries: finalIntent.queries || expanded.queryStrings,
         },
       };
     }
@@ -307,16 +473,22 @@ export class JobsService {
     this.classifyJobsTwoTier(fetchedJobs, companyPolicies);
     this.logger.log(`VISA_VALIDATION_COMPLETED`);
 
-    if (requiresVisa) {
+    if (params.visaSponsorship === VisaSponsorshipStatus.DOES_NOT_SPONSOR) {
+      fetchedJobs = fetchedJobs.filter(
+        (job) => job.visaSponsorshipData?.status === 'NOT_SUPPORTED',
+      );
+    } else if (requiresVisa) {
       fetchedJobs = fetchedJobs.filter(
         (job) => job.visaSponsorshipData?.status !== 'NOT_SUPPORTED',
       );
     }
 
     // 4. Batched DB Deduplication & Persistence (async)
-    this.persistJobsAsync(fetchedJobs).catch((err) => {
-      this.logger.error(`Failed async persistence`, err);
-    });
+    if (searchSource === 'WEB') {
+      this.persistJobsAsync(fetchedJobs).catch((err) => {
+        this.logger.error(`Failed async persistence`, err);
+      });
+    }
 
     // 5. Tokenized relevance scoring (replaces legacy contiguous regex filter)
     const scoredJobs: any[] = [];
@@ -348,33 +520,59 @@ export class JobsService {
         .catch(() => null);
     }
 
-    const candidateBatch = scoredJobs.slice(0, Math.max(params.limit || 20, 30));
-    const batchResult: FastVisaTableBatchResult = await extractFastVisaTableBatch(
-      candidateBatch.map((job) => ({
-        title: job.title,
-        companyName: job.companyName || job.company?.name,
-        company: {
-          name: job.companyName || job.company?.name,
-          visaSponsorshipPolicy: companyPolicies.get(
-            (job.companyName || job.company?.name || '').toLowerCase(),
-          ),
-        },
-        location: job.location,
-        country: job.country,
-        description: job.description,
-        requirements: job.requirements,
-        skills: job.skills,
-        sourceUrl: job.sourceUrl,
-        applyUrl: job.applyUrl || job.sourceUrl,
-      })),
-      {
-        query: params.query,
-        skills: userProfile?.skills,
-        targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
-        requiresVisa,
+    const candidateBatch = scoredJobs.slice(0, fetchLimit);
+    const isLocalNonTest =
+      process.env.NODE_ENV !== 'test' &&
+      (process.env.AI_PROVIDER || config.AI_PROVIDER) === 'local';
+    const remainingBatchBudgetMs = Math.max(0, deadlineMs - Date.now() - 8_000);
+
+    // In local runtime, only send ambiguous UNCLEAR jobs to LLM to save 15-25s; keep deterministic fastpath when all are classified
+    const toBatchInput = (job: any) => ({
+      title: job.title,
+      companyName: job.companyName || job.company?.name,
+      company: {
+        name: job.companyName || job.company?.name,
+        visaSponsorshipPolicy: companyPolicies.get(
+          (job.companyName || job.company?.name || '').toLowerCase(),
+        ),
       },
-      llm,
-    );
+      location: job.location,
+      country: job.country,
+      description: job.description,
+      requirements: job.requirements,
+      skills: job.skills,
+      sourceUrl: job.sourceUrl,
+      applyUrl: job.applyUrl || job.sourceUrl,
+    });
+
+    const ambiguousJobs = isLocalNonTest
+      ? candidateBatch.filter((j) => j.visaClassification?.category === 'UNCLEAR').slice(0, 6)
+      : candidateBatch;
+
+    const batchResult: FastVisaTableBatchResult =
+      isLocalNonTest && ambiguousJobs.length === 0
+        ? await extractFastVisaTableBatch(
+            candidateBatch.map(toBatchInput),
+            {
+              query: params.query,
+              skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
+              targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
+              requiresVisa,
+              timeoutBudgetMs: 0,
+            },
+            llm,
+          )
+        : await extractFastVisaTableBatch(
+            candidateBatch.map(toBatchInput),
+            {
+              query: params.query,
+              skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
+              targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
+              requiresVisa,
+              timeoutBudgetMs: remainingBatchBudgetMs,
+            },
+            llm,
+          );
 
     const rowByUrlOrTitle = new Map<string, FastVisaTableRow>();
     for (const row of batchResult.rows) {
@@ -397,7 +595,7 @@ export class JobsService {
         requirements: job.requirements,
         url,
         source: {
-          type: 'WEB',
+          type: searchSource,
           url,
           fetchedAt: new Date().toISOString(),
         },
@@ -414,14 +612,17 @@ export class JobsService {
     });
 
     const total = jobResults.length;
-    const page = params.page;
-    const limit = params.limit;
     const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+    const pagedJobs =
+      page === 1 && jobResults.length <= limit
+        ? jobResults
+        : jobResults.slice(offset, offset + limit);
 
     return {
       success: true,
-      data: jobResults,
-      jobs: jobResults,
+      data: pagedJobs,
+      jobs: pagedJobs,
       visaTableRows: batchResult.rows,
       visaMarkdownTable: batchResult.markdownTable,
       meta: {
@@ -431,9 +632,11 @@ export class JobsService {
         totalPages,
         hasNextPage: page < totalPages,
         hasPreviousPage: page > 1,
-        intent,
-        expandedQueries: expanded.queryStrings,
+        source: searchSource,
+        intent: finalIntent,
+        expandedQueries: finalIntent.queries || expanded.queryStrings,
         batchExtractionUsedFallback: batchResult.usedFallback,
+        modelUsed: batchResult.modelUsed,
       },
     };
   }
@@ -441,7 +644,8 @@ export class JobsService {
   async *streamSearch(params: SearchParams) {
     this.logger.log(`[JobsService] Starting streaming search for: "${params.query}"`);
     const { expanded, requiresVisa, intent } = this.buildDeterministicIntent(params);
-    this.fireBackgroundIntentExtraction(params);
+    const cacheKey = this.getIntentCacheKey(params);
+    void this.startBackgroundIntentExtraction(params, cacheKey);
 
     const userSpecifiedCountry = params.country ? [params.country] : undefined;
     const visaSponsorshipFilter = requiresVisa
@@ -463,6 +667,7 @@ export class JobsService {
     );
 
     const uniqueJobsMap = new Map<string, boolean>();
+    let emittedCount = 0;
 
     for await (const batch of stream) {
       let fetchedJobs: any[] = batch.filter((job) => {
@@ -528,16 +733,42 @@ export class JobsService {
               evidence: job.visaSponsorshipData.evidence,
             }
           : undefined,
+        visaRelocationSignal:
+          job.visaClassification?.category === 'VISA_SPONSORED'
+            ? 'Visa Sponsored'
+            : job.visaClassification?.category === 'KNOWN_SPONSOR_SILENT'
+            ? 'Known Sponsor (Silent)'
+            : job.visaClassification?.category === 'RELOCATION_PROVIDED'
+            ? 'Relocation Provided'
+            : job.visaClassification?.category === 'NOT_SPONSORED'
+            ? 'No Sponsorship'
+            : 'Check JD',
         semanticMatch: job.matchScore || 0,
       }));
+
+      emittedCount += jobResults.length;
 
       yield {
         success: true,
         data: jobResults,
         jobs: jobResults,
-        meta: { intent, expandedQueries: expanded.queryStrings },
+        meta: { intent, expandedQueries: expanded.queryStrings, streaming: true },
       };
     }
+
+    // Emit final completion event so EventSource clients know the stream ended cleanly
+    yield {
+      success: true,
+      done: true,
+      data: [],
+      jobs: [],
+      meta: {
+        completed: true,
+        total: emittedCount,
+        intent,
+        expandedQueries: expanded.queryStrings,
+      },
+    };
   }
 
   /**
@@ -727,37 +958,114 @@ export class JobsService {
     return { success: true, data: similar };
   }
 
+  private inferTargetCountryCode(country?: string, location?: string): string {
+    const raw = `${country || ''} ${location || ''}`.trim().toLowerCase();
+    if (!raw) return 'UK';
+    if (/\b(uk|u\.k\.|united kingdom|london|manchester|edinburgh|england|britain)\b/.test(raw)) return 'UK';
+    if (/\b(de|germany|berlin|munich|hamburg|frankfurt)\b/.test(raw)) return 'DE';
+    if (/\b(nl|netherlands|amsterdam|rotterdam|eindhoven|utrecht)\b/.test(raw)) return 'NL';
+    if (/\b(ie|ireland|dublin)\b/.test(raw)) return 'IE';
+    if (/\b(ca|canada|toronto|vancouver|montreal)\b/.test(raw)) return 'CA';
+    if (/\b(sg|singapore)\b/.test(raw)) return 'SG';
+    if (/\b(au|australia|sydney|melbourne)\b/.test(raw)) return 'AU';
+    if (/\b(se|sweden|stockholm)\b/.test(raw)) return 'SE';
+    if (/\b(us|usa|u\.s\.|united states|san francisco|new york|austin|seattle)\b/.test(raw)) return 'US';
+    return (country || 'UK').slice(0, 2).toUpperCase();
+  }
+
   /**
    * Prepares an end-to-end application package for a target job:
-   * 1. Extracts the application form schema
-   * 2. Answers questions deterministically (identity, visa knockout, logistics, EEO)
-   * 3. Generates persona-grounded, human-toned answers for open-ended questions in 1 batch
-   * 4. Produces an executable Playwright auto-fill action plan and tailored resume PDF URL
+   * 1. Resolves DB job or ad-hoc jobContext + DB user profile
+   * 2. Extracts the ATS application form schema (HTML or Greenhouse public questions API)
+   * 3. Answers deterministic compliance/visa/relocation/logistics questions (0ms)
+   * 4. Generates persona-grounded, human-toned answers for open-ended questions in 1 batch
+   * 5. Produces an executable Playwright auto-fill action plan & readiness audit
    */
   async prepareApplication(
     jobId: string,
     options?: {
+      userId?: string;
       candidateProfile?: Partial<CandidateProfile>;
       formHtml?: string;
       applyUrl?: string;
+      jobContext?: {
+        title?: string;
+        company?: string;
+        location?: string;
+        country?: string;
+        description?: string;
+        applyUrl?: string;
+      };
     },
   ) {
-    const jobRes = await this.findById(jobId);
-    const job = jobRes.data;
+    let job: any = null;
+    if (jobId && jobId !== 'custom') {
+      try {
+        const jobRes = await this.findById(jobId);
+        job = jobRes.data;
+      } catch (err) {
+        if (!options?.jobContext) {
+          throw err;
+        }
+      }
+    }
+
+    if (!job && options?.jobContext) {
+      job = {
+        id: jobId || 'custom',
+        title: options.jobContext.title || 'Software Engineer',
+        company: { name: options.jobContext.company || 'Target Company' },
+        companyName: options.jobContext.company || 'Target Company',
+        location: options.jobContext.location || 'Remote',
+        country: options.jobContext.country || '',
+        description: options.jobContext.description || '',
+        applyUrl: options.jobContext.applyUrl || options.applyUrl || '',
+        sourceUrl: options.jobContext.applyUrl || options.applyUrl || '',
+      };
+    }
+
+    if (!job) {
+      throw new NotFoundException(`Job ${jobId} not found`);
+    }
 
     const companyName =
-      typeof (job as any).company === 'object' && (job as any).company?.name
-        ? (job as any).company.name
-        : typeof (job as any).company === 'string'
-          ? (job as any).company
-          : (job as any).companyName || 'Target Company';
+      typeof job.company === 'object' && job.company?.name
+        ? job.company.name
+        : typeof job.company === 'string'
+          ? job.company
+          : job.companyName || 'Target Company';
 
     const applyUrl =
-      options?.applyUrl || (job as any).applyUrl || (job as any).url || (job as any).sourceUrl || '';
-    let formHtml = options?.formHtml || '';
+      options?.applyUrl || options?.jobContext?.applyUrl || job.applyUrl || job.url || job.sourceUrl || '';
+    const targetCountry = this.inferTargetCountryCode(job.country, job.location);
 
-    // If formHtml is not provided, try to fetch it if applyUrl is an external web link
-    if (!formHtml && applyUrl && (applyUrl.startsWith('http://') || applyUrl.startsWith('https://'))) {
+    let formHtml = options?.formHtml || '';
+    let form: ExtractedApplicationForm | null = null;
+
+    // Try Greenhouse public questions JSON API if URL matches Greenhouse job posting
+    if (!formHtml && applyUrl) {
+      const ghMatch = applyUrl.match(/(?:job-)?boards\.greenhouse\.io\/([^/]+)\/jobs\/(\d+)/i);
+      if (ghMatch) {
+        try {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 5000);
+          const apiUrl = `https://boards-api.greenhouse.io/v1/boards/${ghMatch[1]}/jobs/${ghMatch[2]}?questions=true`;
+          const res = await fetch(apiUrl, { signal: controller.signal });
+          clearTimeout(timeout);
+          if (res.ok) {
+            const apiJson = (await res.json()) as any;
+            if (Array.isArray(apiJson?.questions) && apiJson.questions.length > 0) {
+              form = extractGreenhouseApiForm(apiJson, applyUrl);
+            }
+          }
+        } catch {
+          // Fall back to direct HTML fetch
+        }
+      }
+    }
+
+    // If form not resolved via API and HTML wasn't provided, try fetching HTML page
+    if (!form && !formHtml && applyUrl && (applyUrl.startsWith('http://') || applyUrl.startsWith('https://'))) {
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 6000);
@@ -777,16 +1085,23 @@ export class JobsService {
       }
     }
 
-    // Fallback baseline HTML if no form was fetched
-    if (!formHtml) {
-      formHtml = `
+    if (formHtml && !form) {
+      const parsed = extractApplicationForm(formHtml, applyUrl);
+      if (parsed.fields.length > 0 || options?.formHtml) {
+        form = parsed;
+      }
+    }
+
+    // Fallback baseline HTML if external ATS returned an empty/JS shell or offline
+    if (!form) {
+      const fallbackHtml = `
         <form id="application_form">
           <input type="text" id="first_name" name="first_name" required="required" />
           <input type="text" id="last_name" name="last_name" required="required" />
           <input type="email" id="email" name="email" required="required" />
           <input type="tel" id="phone" name="phone" />
           <input type="file" id="resume" name="resume" required="required" />
-          <label for="work_authorization">Are you legally authorised to work in the UK/EU?</label>
+          <label for="work_authorization">Are you legally authorised to work in ${targetCountry}?</label>
           <select id="work_authorization" name="work_authorization">
             <option value="1">Yes</option>
             <option value="0">No</option>
@@ -800,16 +1115,33 @@ export class JobsService {
           <textarea id="why_company" name="why_company"></textarea>
         </form>
       `;
+      form = extractApplicationForm(fallbackHtml, applyUrl);
     }
 
-    const form = extractApplicationForm(formHtml, applyUrl);
+    // Optionally hydrate candidate profile from DB user record when userId is provided
+    let dbProfile: any = null;
+    if (options?.userId && typeof this.visaIntelligenceService?.buildCandidateProfile === 'function') {
+      dbProfile = await this.visaIntelligenceService
+        .buildCandidateProfile(options.userId)
+        .catch(() => null);
+    }
 
-    // Merge candidate profile with sensible defaults
+    const dbNameParts = String(dbProfile?.name || '').trim().split(/\s+/).filter(Boolean);
+    const firstName =
+      options?.candidateProfile?.firstName || dbNameParts[0] || 'Arjun';
+    const lastName =
+      options?.candidateProfile?.lastName ||
+      (dbNameParts.length > 1 ? dbNameParts.slice(1).join(' ') : 'Sharma');
+    const fullName =
+      options?.candidateProfile?.fullName ||
+      dbProfile?.name ||
+      `${firstName} ${lastName}`.trim();
+
     const candidateProfile: CandidateProfile = {
-      fullName: options?.candidateProfile?.fullName || 'Arjun Sharma',
-      firstName: options?.candidateProfile?.firstName || 'Arjun',
-      lastName: options?.candidateProfile?.lastName || 'Sharma',
-      email: options?.candidateProfile?.email || 'arjun.sharma@example.com',
+      fullName,
+      firstName,
+      lastName,
+      email: options?.candidateProfile?.email || dbProfile?.email || 'arjun.sharma@example.com',
       phone: options?.candidateProfile?.phone || '+91 98765 43210',
       currentCity: options?.candidateProfile?.currentCity || 'Noida',
       currentCountry: options?.candidateProfile?.currentCountry || 'India',
@@ -817,12 +1149,25 @@ export class JobsService {
       linkedInUrl: options?.candidateProfile?.linkedInUrl || 'https://linkedin.com/in/arjun-sharma-dev',
       githubUrl: options?.candidateProfile?.githubUrl || 'https://github.com/arjunsharma',
       portfolioUrl: options?.candidateProfile?.portfolioUrl || 'https://arjunsharma.dev',
-      requiresVisaSponsorship: options?.candidateProfile?.requiresVisaSponsorship ?? true,
-      targetCountries: options?.candidateProfile?.targetCountries || ['UK', 'DE', 'NL'],
+      requiresVisaSponsorship:
+        options?.candidateProfile?.requiresVisaSponsorship ??
+        dbProfile?.visaRequirements?.requiresSponsorship ??
+        true,
+      targetCountries:
+        options?.candidateProfile?.targetCountries ||
+        dbProfile?.targetCountries || ['UK', 'DE', 'NL'],
       noticePeriod: options?.candidateProfile?.noticePeriod || '30 days',
       earliestStartDate: options?.candidateProfile?.earliestStartDate || '1 month',
+      yearsOfExperience:
+        options?.candidateProfile?.yearsOfExperience ??
+        dbProfile?.totalExperienceYears ??
+        10,
+      currentCompany: options?.candidateProfile?.currentCompany,
+      currentTitle: options?.candidateProfile?.currentTitle,
+      openToRelocate: options?.candidateProfile?.openToRelocate ?? true,
+      coverLetterText: options?.candidateProfile?.coverLetterText,
       salaryExpectations: options?.candidateProfile?.salaryExpectations || {
-        currency: 'GBP',
+        currency: targetCountry === 'DE' || targetCountry === 'NL' || targetCountry === 'IE' ? 'EUR' : targetCountry === 'US' ? 'USD' : 'GBP',
         minimum: 90000,
         expected: 105000,
       },
@@ -838,7 +1183,6 @@ export class JobsService {
       ],
     };
 
-    const targetCountry = (job.country || 'UK').toUpperCase();
     const persona = selectPersonaForJob(job.title || '', job.description || '');
     const responder = new FormQuestionResponder();
 
@@ -855,10 +1199,11 @@ export class JobsService {
     }> = [];
 
     const openEndedToBatch: Array<{ id: string; question: string; field: ExtractedFormField }> = [];
+    const knockoutWarnings: string[] = [];
 
     // Categorize and answer deterministic fields first
     for (const field of form.fields) {
-      if (field.type === 'file') continue; // Resume handled separately
+      if (field.type === 'file') continue;
 
       const category = classifyFormQuestion(field.label, field.options?.map((o) => o.label));
 
@@ -877,6 +1222,10 @@ export class JobsService {
           candidateProfile,
           jobTargetCountry: targetCountry,
         });
+
+        if (answer.isKnockoutRisk && answer.reasoning) {
+          knockoutWarnings.push(answer.reasoning);
+        }
 
         formAnswers.push({
           fieldId: field.fieldId,
@@ -922,7 +1271,6 @@ export class JobsService {
 
     const tailoredResumePdfUrl = `/api/v1/resumes/${jobId}/tailored.pdf`;
 
-    // Generate executable Playwright auto-fill action plan
     const answersMap: Record<string, string> = {};
     for (const ans of formAnswers) {
       answersMap[ans.fieldId] = ans.selectedOptionValue || ans.suggestedAnswer;
@@ -933,10 +1281,14 @@ export class JobsService {
     return {
       success: true,
       data: {
-        jobId,
+        jobId: job.id || jobId,
         jobTitle: job.title,
         company: companyName,
         targetCountry,
+        atsProvider: form.atsProvider,
+        readinessScore: autofillPlan.readinessScore,
+        missingRequiredFields: autofillPlan.missingRequiredFields,
+        knockoutWarnings,
         persona: {
           id: persona.id,
           title: persona.title,

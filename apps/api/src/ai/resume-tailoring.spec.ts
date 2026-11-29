@@ -816,5 +816,76 @@ Requirements:
       expect(content).toMatch(/WCAG 2\.1 AA/i);
     });
   });
+
+  describe('Plain-Text ATS Report & Human-Voice Sanitization', () => {
+    it('extracts skills, experience bullets, and education from plain-text resumes in generateATSReport', async () => {
+      const realOptimizer = new ATSOptimizerAgent();
+      const atsAiService = new AiService(
+        mockAiPkgService as AIServiceType,
+        mockCoordinator as CoordinatorAgent,
+        mockVisaDetection as VisaDetectionAgent,
+        mockResumeMatch as ResumeMatchAgent,
+        mockResumeImprovement as ResumeImprovementAgent,
+        mockCoverLetter as CoverLetterAgent,
+        mockInterview as InterviewAgent,
+        realOptimizer,
+      );
+
+      const plainResume = [
+        'Alex Rivera',
+        'Senior Backend Engineer',
+        'Summary: Distributed systems engineer with 8 years building Node.js, TypeScript, and PostgreSQL platforms.',
+        'Core: Node.js, TypeScript, PostgreSQL, Redis, AWS, Kubernetes, Docker, Kafka',
+        '- Built event-driven microservices handling 20k msg/s with Kafka, Node.js, and TypeScript.',
+        '- Scaled PostgreSQL and Redis cluster capacity on AWS EKS with Docker and Kubernetes.',
+        'Master of Science in Computer Science, TU Munich, 2018',
+      ].join('\n');
+
+      const report = await atsAiService.generateATSReport(
+        plainResume,
+        sampleJobDescription,
+        'Senior Backend Platform Engineer',
+        'Zalando SE',
+      );
+
+      expect(report.success).toBe(true);
+      expect(report.data).toBeDefined();
+      expect(report.data!.normalizedScore).toBeGreaterThanOrEqual(70);
+      expect(report.data!.matchedSkills).toEqual(
+        expect.arrayContaining(['Node.js', 'TypeScript', 'PostgreSQL', 'AWS']),
+      );
+    });
+
+    it('sanitizes banned buzzwords and Unicode arrows via sanitizeResumeForTargetRole', () => {
+      const dirty = {
+        basics: {
+          name: 'Alex Rivera',
+          location: 'India → Berlin | Visa Sponsorship Required',
+          summary: 'Spearheaded dynamic landscape and pioneered mission-critical cloud systems with Lighthouse 62 → 94.',
+        },
+        experience: [
+          {
+            id: 'exp-1',
+            role: 'Senior Engineer',
+            company: 'Acme',
+            bullets: ['Orchestrated seamlessly across microservices using Go and Kafka.'],
+          },
+        ],
+        skillsFlat: ['Core: Go, Kafka'],
+        achievements: ['Improved Lighthouse score 62 → 94'],
+      };
+
+      const cleaned = (aiService as any).sanitizeResumeForTargetRole(
+        dirty,
+        { jobTitle: 'Senior Backend Go Engineer', requiredSkills: ['Go', 'Kafka'], techStack: ['Go'] },
+        'A',
+      );
+
+      expect(cleaned.basics.summary).not.toMatch(/spearheaded|pioneered|dynamic landscape|mission-critical|→/i);
+      expect(cleaned.basics.location).not.toMatch(/→/);
+      expect(cleaned.experience[0].bullets[0]).not.toMatch(/orchestrated|seamlessly/i);
+      expect(cleaned.achievements[0]).toContain('62 to 94');
+    });
+  });
 });
 

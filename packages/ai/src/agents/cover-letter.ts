@@ -1,9 +1,10 @@
-import { ollamaClient } from '../ollama/client';
+import { ollamaClient } from '../ollama/client.ts';
 import type { IAgent, AgentOutput } from '@visapilot/shared';
-import type { AgentContext } from '../types';
+import type { AgentContext } from '../types.ts';
 import { AgentType } from '@visapilot/shared';
-import { CoverLetterSchema } from '../types';
+import { CoverLetterSchema } from '../types.ts';
 import type { ATSMatchScore, JDAnalysis } from '@visapilot/shared';
+import { sanitizeHumanResumeText } from '../utils/resume-sanitizer.ts';
 
 export interface EnhancedCoverLetterParams {
   userName: string;
@@ -125,39 +126,25 @@ export class CoverLetterAgent implements IAgent {
     companyValues: string[];
     tone: string;
   }> {
-    const prompt = `Analyze this job description and extract key information.
+    // Fast deterministic extraction saves a redundant LLM call before cover letter generation
+    const skills = Array.from(
+      new Set(
+        jobDescription.match(
+          /\b(React(?:\.js)?|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java(?!Script)|Go|Golang|Rust|Docker|Kubernetes|Terraform|AWS|GCP|Azure|PostgreSQL|MySQL|MongoDB|Redis|Kafka|GraphQL|REST|gRPC|CI\/CD|Microservices|Distributed\s*Systems|LangChain|RAG|MCP|LLM|PyTorch|Tailwind)\b/gi,
+        ) || [],
+      ),
+    );
+    const lines = jobDescription
+      .split('\n')
+      .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
+      .filter((l) => l.length > 25 && l.length < 180);
 
-Job Description:
-${jobDescription.slice(0, 3000)}
-
-Return a JSON object with:
-1. requiredSkills: array of key skills required
-2. keyResponsibilities: array of main responsibilities
-3. companyValues: array of company values/mission statements mentioned
-4. tone: the tone of the job description (formal, casual, technical, etc.)
-
-Return ONLY valid JSON:`;
-
-    try {
-      const response = await ollamaClient.generateCompletion(prompt, {
-        temperature: 0.1,
-        maxTokens: 800,
-      });
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        return {
-          requiredSkills: Array.isArray(parsed.requiredSkills) ? parsed.requiredSkills : [],
-          keyResponsibilities: Array.isArray(parsed.keyResponsibilities) ? parsed.keyResponsibilities : [],
-          companyValues: Array.isArray(parsed.companyValues) ? parsed.companyValues : [],
-          tone: String(parsed.tone || 'professional'),
-        };
-      }
-    } catch {
-      // fall through
-    }
-
-    return { requiredSkills: [], keyResponsibilities: [], companyValues: [], tone: 'professional' };
+    return {
+      requiredSkills: skills,
+      keyResponsibilities: lines.slice(0, 4),
+      companyValues: ['engineering excellence', 'collaboration', 'scalability'],
+      tone: 'professional',
+    };
   }
 
   private identifyMatchingPoints(
@@ -256,30 +243,26 @@ ${atsContext}
 ${companyContext}
 
 Job Description Context:
-${params.jobDescription.slice(0, 2000)}
+${params.jobDescription.slice(0, 1500)}
 
 STRICT RULES:
 1. Mention the target role (${params.jobTitle}) by name in the opening.
-2. Reference the company's (${params.companyName}) relevant needs from the JD.
-3. Connect the candidate's ACTUAL experience to those needs — use details from the resume context above.
-4. Highlight the strongest 2-4 qualifications from the matched skills list.
-5. Use JD terminology naturally — do not force keywords unnaturally.
-6. AVOID generic AI language ("I am a results-driven professional", "I am confident", "I am passionate").
-7. Do NOT repeat the entire resume — highlight only the most compelling points.
-8. NEVER fabricate company information or candidate experience.
-9. Keep it concise: 250-400 words, 3 paragraphs maximum.
-10. Do NOT include placeholder text like [Your Name] or [Date].
-11. Use a ${params.tone} tone throughout.
+2. Reference ${params.companyName}'s technical needs from the JD.
+3. Connect the candidate's ACTUAL experience to those needs using 2-4 matched skills.
+4. Use a direct, genuine human voice; avoid clichés or AI buzzwords (no spearheaded, pioneered, orchestrated, seamlessly, cutting-edge, thrilled, passionate).
+5. Keep it concise: 220-320 words, 3 paragraphs max. Never use placeholders like [Your Name].
+6. Tone: ${params.tone}.
 
-Return ONLY the cover letter content, no additional text:`;
+Return ONLY the cover letter text:`;
 
     try {
       const response = await ollamaClient.generateCompletion(prompt, {
-        temperature: 0.7,
-        maxTokens: 1000,
+        temperature: 0.45,
+        maxTokens: 450,
+        timeoutMs: 45_000,
       });
 
-      const text = response.trim();
+      const text = sanitizeHumanResumeText(response);
       if (text.length > 100) return text;
     } catch {
       // fall through to fallback

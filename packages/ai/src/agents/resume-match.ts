@@ -1,8 +1,123 @@
-import { ollamaClient } from '../ollama/client';
+import { ollamaClient } from '../ollama/client.ts';
 import type { IAgent, AgentOutput } from '@visapilot/shared';
-import type { AgentContext } from '../types';
+import type { AgentContext } from '../types.ts';
 import { AgentType } from '@visapilot/shared';
-import { ATSScoreSchema } from '../types';
+import { ATSScoreSchema } from '../types.ts';
+import { extractAndParseJson } from '../utils/json-parser.ts';
+import { sanitizeHumanResumeText } from '../utils/resume-sanitizer.ts';
+
+const RESUME_MATCH_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    jobKeywords: { type: 'array', items: { type: 'string' } },
+    resumeKeywords: { type: 'array', items: { type: 'string' } },
+    experienceScore: { type: 'number' },
+    experienceDetails: { type: 'string' },
+    educationScore: { type: 'number' },
+    educationDetails: { type: 'string' },
+    suggestions: { type: 'array', items: { type: 'string' } },
+  },
+  required: [
+    'jobKeywords',
+    'resumeKeywords',
+    'experienceScore',
+    'educationScore',
+    'suggestions',
+  ],
+};
+
+const SKILL_CANONICAL_ALIASES: Record<string, string> = {
+  'react.js': 'react',
+  reactjs: 'react',
+  'next.js': 'nextjs',
+  next: 'nextjs',
+  'node.js': 'nodejs',
+  node: 'nodejs',
+  ts: 'typescript',
+  js: 'javascript',
+  golang: 'go',
+  postgres: 'postgresql',
+  mongo: 'mongodb',
+  k8s: 'kubernetes',
+  'amazon web services': 'aws',
+  'google cloud': 'gcp',
+  'google cloud platform': 'gcp',
+  'microsoft azure': 'azure',
+  'gen ai': 'genai',
+  'generative ai': 'genai',
+  llms: 'llm',
+  'large language model': 'llm',
+  'large language models': 'llm',
+  'ai agent': 'agentic ai',
+  'ai agents': 'agentic ai',
+  agentic: 'agentic ai',
+  'retrieval augmented generation': 'rag',
+  'retrieval-augmented generation': 'rag',
+  'model context protocol': 'mcp',
+  cicd: 'ci/cd',
+  'ci cd': 'ci/cd',
+  'fast api': 'fastapi',
+  'nest.js': 'nestjs',
+  'spring boot': 'springboot',
+  restful: 'rest',
+  'micro-services': 'microservices',
+  'distributed computing': 'distributed systems',
+  'tailwindcss': 'tailwind',
+  'tailwind css': 'tailwind',
+  'opensearch': 'elasticsearch',
+};
+
+function canonicalizeSkill(skill: string): string {
+  const cleaned = skill.toLowerCase().replace(/\s+/g, ' ').trim();
+  return SKILL_CANONICAL_ALIASES[cleaned] || cleaned;
+}
+
+function extractDeterministicKeywords(text: string): string[] {
+  const matches =
+    text.match(
+      /\b(React(?:\.js)?|ReactJS|Next\.?js|TypeScript|JavaScript|Node\.?js|Python|Java(?!Script)|Go|Golang|Rust|Ruby|Scala|Kotlin|C\+\+|C#|\.NET|FastAPI|NestJS|Express(?:\.js)?|Spring\s*Boot|Django|Flask|PostgreSQL|Postgres|MySQL|MongoDB|Redis|Elasticsearch|OpenSearch|DynamoDB|Cassandra|Kafka|RabbitMQ|NATS|AWS|Amazon\s+Web\s+Services|GCP|Google\s+Cloud|Azure|Docker|Kubernetes|K8s|Helm|Terraform|Ansible|Prometheus|Grafana|OpenTelemetry|CI\/CD|CICD|GitHub\s*Actions|GraphQL|REST(?:ful)?|gRPC|Protobuf|Microservices|Distributed\s*Systems|System\s*Design|Event[- ]Driven|LangChain|LangGraph|RAG|MCP|Model\s+Context\s+Protocol|LLM|LLMs|GenAI|Generative\s+AI|Agentic\s+AI|PyTorch|TensorFlow|Vector\s+Databases?|Embeddings|Tailwind(?:\s*CSS)?|Redux|TanStack|Jest|Playwright|Cypress)\b/gi,
+    ) || [];
+  return Array.from(new Set(matches.map((m) => canonicalizeSkill(m))));
+}
+
+function estimateExperienceAlignment(
+  resumeContent: string,
+  jobDescription: string,
+): { score: number; details: string } {
+  const jdYearsMatch = jobDescription.match(/(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience|software|engineering|backend|frontend|full)/i);
+  const requiredYears = jdYearsMatch ? parseInt(jdYearsMatch[1], 10) : 0;
+
+  const resumeYearsMatches = Array.from(
+    resumeContent.matchAll(/(\d+)\s*\+?\s*(?:years?|yrs?)/gi),
+  ).map((m) => parseInt(m[1], 10));
+  const maxResumeYears = resumeYearsMatches.length > 0 ? Math.max(...resumeYearsMatches) : 0;
+
+  const hasQuantifiedMetrics = /\b\d+(?:\.\d+)?%|\b\d+[kKmMbB]\b|\b\d+\s*(?:ms|s|tps|rps|qps|users|requests)\b/i.test(resumeContent);
+  const seniorityMatch =
+    (/\b(senior|staff|principal|lead|architect)\b/i.test(jobDescription) &&
+      /\b(senior|staff|principal|lead|architect)\b/i.test(resumeContent)) ||
+    !/\b(senior|staff|principal|lead|architect)\b/i.test(jobDescription);
+
+  let score = 68;
+  if (requiredYears > 0 && maxResumeYears > 0) {
+    score = maxResumeYears >= requiredYears ? 90 : Math.max(55, Math.round((maxResumeYears / requiredYears) * 85));
+  } else if (seniorityMatch) {
+    score = 82;
+  }
+  if (hasQuantifiedMetrics) {
+    score = Math.min(96, score + 6);
+  }
+  if (!seniorityMatch) {
+    score = Math.max(52, score - 10);
+  }
+
+  const details =
+    requiredYears > 0
+      ? `Matched against ~${requiredYears}+ years JD requirement${hasQuantifiedMetrics ? ' with quantified delivery metrics' : ''}.`
+      : `Evaluated role seniority${hasQuantifiedMetrics ? ' and quantified engineering outcomes' : ''}.`;
+
+  return { score, details };
+}
 
 export class ResumeMatchAgent implements IAgent {
   readonly name = 'Resume Match Agent';
@@ -18,29 +133,40 @@ export class ResumeMatchAgent implements IAgent {
       const resumeContent = context.resumeContent || '';
       const jobDescription = context.jobDescription || '';
 
-      // Step 1: Extract keywords from both resume and job
-      const jobKeywords = await this.extractKeywords(jobDescription, 'job');
-      const resumeKeywords = await this.extractKeywords(resumeContent, 'resume');
+      // Single-shot structured ATS analysis optimized for local llama3.2:latest
+      const singleShot = await this.analyzeSingleShot(resumeContent, jobDescription);
+      const detJobKw = extractDeterministicKeywords(jobDescription);
+      const detResumeKw = extractDeterministicKeywords(resumeContent);
 
-      // Step 2: Calculate keyword match
+      const jobKeywords = Array.from(
+        new Set([...(singleShot?.jobKeywords || []).map(canonicalizeSkill), ...detJobKw]),
+      );
+      const resumeKeywords = Array.from(
+        new Set([...(singleShot?.resumeKeywords || []).map(canonicalizeSkill), ...detResumeKw]),
+      );
+
       const keywordAnalysis = this.calculateKeywordMatch(jobKeywords, resumeKeywords);
-
-      // Step 3: Calculate experience match
-      const experienceAnalysis = await this.calculateExperienceMatch(
-        resumeContent,
-        jobDescription,
-      );
-
-      // Step 4: Calculate education match
-      const educationAnalysis = await this.calculateEducationMatch(
-        resumeContent,
-        jobDescription,
-      );
-
-      // Step 5: Calculate skills match
+      const detExp = estimateExperienceAlignment(resumeContent, jobDescription);
+      const blendedExpScore = singleShot
+        ? Math.round(singleShot.experienceScore * 0.6 + detExp.score * 0.4)
+        : Math.round(detExp.score * 0.7 + keywordAnalysis.score * 0.3);
+      const experienceAnalysis = {
+        score: Math.min(100, Math.max(40, blendedExpScore)),
+        details: singleShot?.experienceDetails || detExp.details,
+      };
+      const hasDegree = /bachelor|master|b\.?tech|m\.?tech|b\.?e\.?|m\.?s\.?|mca|bca|degree|university|computer science/i.test(resumeContent);
+      const hasCert = /aws certified|cka|ckad|gcp|azure|certified/i.test(resumeContent);
+      const educationAnalysis = singleShot
+        ? {
+            score: singleShot.educationScore,
+            details: singleShot.educationDetails,
+          }
+        : {
+            score: hasDegree ? (hasCert ? 92 : 86) : hasCert ? 78 : 65,
+            details: 'Degree & certification alignment check',
+          };
       const skillsAnalysis = this.calculateSkillsMatch(jobKeywords, resumeKeywords);
 
-      // Step 6: Calculate overall ATS score
       const overallScore = this.calculateOverallScore({
         keywordMatch: keywordAnalysis.score,
         experienceMatch: experienceAnalysis.score,
@@ -48,13 +174,36 @@ export class ResumeMatchAgent implements IAgent {
         skillsMatch: skillsAnalysis,
       });
 
-      // Step 7: Generate improvement suggestions
-      const suggestions = await this.generateSuggestions(
-        keywordAnalysis,
-        experienceAnalysis,
-        educationAnalysis,
-        skillsAnalysis,
-      );
+      const baseSuggestions: string[] = [];
+      if (keywordAnalysis.score < 70 && keywordAnalysis.missing.length > 0) {
+        baseSuggestions.push(
+          `Add missing keywords to your resume: ${keywordAnalysis.missing.slice(0, 5).join(', ')}`,
+        );
+      }
+      if (experienceAnalysis.score < 70) {
+        baseSuggestions.push(
+          'Highlight relevant experience with concrete metrics in your resume summary and top bullets',
+        );
+      }
+      if (educationAnalysis.score < 70) {
+        baseSuggestions.push(
+          'Include relevant degree credentials or cloud certifications matching job requirements',
+        );
+      }
+      if (skillsAnalysis < 60) {
+        baseSuggestions.push(
+          'Align your dedicated skills section with the primary technical stack in the job description',
+        );
+      }
+
+      const suggestions = Array.from(
+        new Set([
+          ...(singleShot?.suggestions || []).map((s) => sanitizeHumanResumeText(s)),
+          ...baseSuggestions,
+        ]),
+      )
+        .filter(Boolean)
+        .slice(0, 5);
 
       const result = {
         overallScore,
@@ -67,7 +216,6 @@ export class ResumeMatchAgent implements IAgent {
         suggestions,
       };
 
-      // Validate
       const parsed = ATSScoreSchema.parse(result);
 
       return {
@@ -82,7 +230,7 @@ export class ResumeMatchAgent implements IAgent {
           },
           optimizationPriority: this.getOptimizationPriorities(parsed),
         },
-        confidence: 0.8,
+        confidence: singleShot ? 0.85 : 0.7,
         metadata: {
           jobKeywordsFound: jobKeywords.length,
           resumeKeywordsFound: resumeKeywords.length,
@@ -96,6 +244,67 @@ export class ResumeMatchAgent implements IAgent {
         error: error instanceof Error ? error.message : 'Resume match agent failed',
         confidence: 0,
       };
+    }
+  }
+
+  private async analyzeSingleShot(
+    resumeContent: string,
+    jobDescription: string,
+  ): Promise<{
+    jobKeywords: string[];
+    resumeKeywords: string[];
+    experienceScore: number;
+    experienceDetails: string;
+    educationScore: number;
+    educationDetails: string;
+    suggestions: string[];
+  } | null> {
+    const prompt = `Analyze this resume against the job description and return strict JSON.
+
+Job Description:
+${jobDescription.slice(0, 1800)}
+
+Resume:
+${resumeContent.slice(0, 1800)}
+
+Return JSON with:
+- "jobKeywords": array of 8-20 key technical skills & qualifications from JD (lowercase)
+- "resumeKeywords": array of technical skills & qualifications found in resume (lowercase)
+- "experienceScore": integer 0-100 matching experience relevance and seniority
+- "experienceDetails": 1 concise sentence explaining experience fit
+- "educationScore": integer 0-100 matching degree/certifications
+- "educationDetails": 1 concise sentence explaining education fit
+- "suggestions": array of 3 concrete, plain-language resume improvements`;
+
+    try {
+      const response = await ollamaClient.generateCompletion(prompt, {
+        temperature: 0.1,
+        maxTokens: 450,
+        jsonMode: true,
+        responseSchema: RESUME_MATCH_SCHEMA,
+        timeoutMs: 25_000,
+      });
+
+      const parsed = extractAndParseJson<Record<string, unknown>>(response);
+      if (!parsed || typeof parsed !== 'object') return null;
+
+      return {
+        jobKeywords: Array.isArray(parsed.jobKeywords)
+          ? parsed.jobKeywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean)
+          : [],
+        resumeKeywords: Array.isArray(parsed.resumeKeywords)
+          ? parsed.resumeKeywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean)
+          : [],
+        experienceScore: Math.min(100, Math.max(0, Math.round(Number(parsed.experienceScore) || 65))),
+        experienceDetails: String(parsed.experienceDetails || ''),
+        educationScore: Math.min(100, Math.max(0, Math.round(Number(parsed.educationScore) || 75))),
+        educationDetails: String(parsed.educationDetails || ''),
+        suggestions: Array.isArray(parsed.suggestions)
+          ? parsed.suggestions.map((s) => String(s).trim()).filter(Boolean)
+          : [],
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -124,6 +333,12 @@ Return keywords as a comma-separated list:`;
     }
   }
 
+  private isKeywordMatched(jobKeyword: string, normalizedResumeSet: Set<string>, resumeArr: string[]): boolean {
+    const canonJob = canonicalizeSkill(jobKeyword);
+    if (normalizedResumeSet.has(canonJob)) return true;
+    return resumeArr.some((r) => r.includes(canonJob) || canonJob.includes(r));
+  }
+
   private calculateKeywordMatch(
     jobKeywords: string[],
     resumeKeywords: string[],
@@ -132,29 +347,18 @@ Return keywords as a comma-separated list:`;
     missing: string[];
     score: number;
   } {
-    const jobLower = jobKeywords.map((k) => k.toLowerCase());
-    const resumeLower = resumeKeywords.map((k) => k.toLowerCase());
+    const jobCanon = Array.from(new Set(jobKeywords.map(canonicalizeSkill)));
+    const resumeCanon = Array.from(new Set(resumeKeywords.map(canonicalizeSkill)));
+    const resumeSet = new Set(resumeCanon);
 
-    const matched = jobLower.filter((keyword) =>
-      resumeLower.some(
-        (resume) =>
-          resume.includes(keyword) || keyword.includes(resume),
-      ),
-    );
+    const matched = jobCanon.filter((keyword) => this.isKeywordMatched(keyword, resumeSet, resumeCanon));
+    const missing = jobCanon.filter((keyword) => !this.isKeywordMatched(keyword, resumeSet, resumeCanon));
 
-    const missing = jobLower.filter(
-      (keyword) =>
-        !resumeLower.some(
-          (resume) =>
-            resume.includes(keyword) || keyword.includes(resume),
-        ),
-    );
-
-    const score = jobLower.length > 0
-      ? Math.round((matched.length / jobLower.length) * 100)
+    const score = jobCanon.length > 0
+      ? Math.round((matched.length / jobCanon.length) * 100)
       : 0;
 
-    return { matched: [...new Set(matched)], missing: [...new Set(missing)], score };
+    return { matched, missing, score };
   }
 
   private async calculateExperienceMatch(
@@ -240,16 +444,18 @@ Return ONLY a JSON with "score" (0-100) and "details" (string):`;
     jobKeywords: string[],
     resumeKeywords: string[],
   ): number {
-    const skillKeywords = jobKeywords.filter(
-      (k) =>
-        !['experience', 'year', 'degree', 'bachelor', 'master', 'phd'].includes(k),
+    const skillKeywords = Array.from(
+      new Set(
+        jobKeywords
+          .map(canonicalizeSkill)
+          .filter((k) => !['experience', 'year', 'degree', 'bachelor', 'master', 'phd'].includes(k)),
+      ),
     );
+    const resumeCanon = Array.from(new Set(resumeKeywords.map(canonicalizeSkill)));
+    const resumeSet = new Set(resumeCanon);
 
     const matchedCount = skillKeywords.filter((keyword) =>
-      resumeKeywords.some(
-        (resume) =>
-          resume.includes(keyword) || keyword.includes(resume),
-      ),
+      this.isKeywordMatched(keyword, resumeSet, resumeCanon),
     ).length;
 
     return skillKeywords.length > 0

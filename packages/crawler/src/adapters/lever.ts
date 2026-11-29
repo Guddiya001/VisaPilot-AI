@@ -1,6 +1,7 @@
 import { JobSource, JobType, WorkMode } from '@visapilot/shared';
 import type { SearchFilters, Job } from '@visapilot/shared';
 import { BaseCrawlerAdapter } from './base.ts';
+import { orderBoardsForCountries } from '../discovery/known-sponsors.ts';
 
 interface LeverJob {
   id: string;
@@ -48,15 +49,17 @@ export class LeverAdapter extends BaseCrawlerAdapter {
   }
 
   async *searchJobs(filters: SearchFilters): AsyncGenerator<Job> {
+    const orderedBoards = orderBoardsForCountries(this.boardTokens, filters.countries);
     const results = await this.mapWithConcurrency(
-      this.boardTokens,
+      orderedBoards,
       8,
       async (company): Promise<Job[]> => {
         try {
-          const url = `${this.config.baseUrl}/postings/${company}?limit=50&mode=json`;
-          const response = await this.makeRequest(url);
-          if (!response.ok) return [];
-          const data = await response.json();
+          const url = `${this.config.baseUrl}/postings/${company}?limit=60&mode=json`;
+          const { ok, data } = await this.fetchJsonCached<LeverJob[] | { data?: LeverJob[] }>(url, {
+            signal: filters.signal,
+          });
+          if (!ok || !data) return [];
           const rawJobs: LeverJob[] = Array.isArray(data)
             ? data
             : (data as { data?: LeverJob[] })?.data || [];

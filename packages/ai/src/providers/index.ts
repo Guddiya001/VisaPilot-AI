@@ -1,10 +1,10 @@
 import { config } from '@visapilot/config';
-import type { IProvider } from './base';
-import { AIProviderType } from './base';
-import { OllamaProvider } from './ollama';
-import { GroqProvider } from './groq';
-import { GeminiProvider } from './gemini';
-import { AgentRouterProvider } from './agentrouter';
+import type { IProvider } from './base.ts';
+import { AIProviderType } from './base.ts';
+import { OllamaProvider } from './ollama.ts';
+import { GroqProvider } from './groq.ts';
+import { GeminiProvider } from './gemini.ts';
+import { AgentRouterProvider } from './agentrouter.ts';
 
 let providerInstance: IProvider | null = null;
 
@@ -39,6 +39,6 @@ export function resetAIProvider(): void {
   providerInstance = null;
 }
 
-export type { IProvider } from './base';
-export { AIProviderType } from './base';
+export type { IProvider } from './base.ts';
+export { AIProviderType } from './base.ts';
 

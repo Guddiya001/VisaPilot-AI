@@ -23,9 +23,12 @@
  *   NEVER logs: API key, Authorization header, prompt content, or sensitive user data.
  */
 
+import { config } from '@visapilot/config';
 import { selectModelForTask, type TaskType, type ModelId } from './models.ts';
 import { generateWithFallback, streamFromAgentRouter, type ChatMessage, type LLMResult } from './model-router.ts';
 import { buildBaseMessages, BASE_SYSTEM_PROMPT } from './prompts/base.ts';
+import { getAIProvider, AIProviderType } from '../providers/index.ts';
+import { resolveOllamaModelName } from '../utils/json-parser.ts';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -51,6 +54,12 @@ export interface GenerateParams {
   requestId?: string;
   /** Optional structured JSON schema for schema-guided generation. */
   responseSchema?: Record<string, unknown>;
+  /** Optional JSON mode flag for providers supporting raw JSON output. */
+  jsonMode?: boolean;
+  /** Optional per-request timeout override (ms). */
+  timeoutMs?: number;
+  /** Optional context window override for local Ollama. */
+  numCtx?: number;
 }
 
 export interface StreamParams {
@@ -116,16 +125,26 @@ function generateRequestId(): string {
 // ---------------------------------------------------------------------------
 
 class LLMService {
+  private readonly respectProviderConfig: boolean;
+
+  constructor(options?: { respectProviderConfig?: boolean }) {
+    this.respectProviderConfig = options?.respectProviderConfig ?? false;
+  }
+
+  private getActiveProviderMode(): string {
+    if (!this.respectProviderConfig) {
+      return AIProviderType.AGENTROUTER;
+    }
+    return process.env.AI_PROVIDER || config.AI_PROVIDER;
+  }
+
   /**
-   * Generates a completion using AgentRouter.
-   *
-   * Model selection priority:
-   *   1. Explicit `model` param
-   *   2. `task`-based auto-selection via selectModelForTask()
-   *   3. Falls back to Claude Opus 4.8 (default for general tasks)
+   * Generates a completion using the configured provider (Ollama local llama3.2:latest,
+   * Groq, Gemini, or AgentRouter fallback chain).
    */
   async generate(params: GenerateParams): Promise<LLMResult> {
     const requestId = params.requestId ?? generateRequestId();
+    const activeMode = this.getActiveProviderMode();
 
     // Resolve model: explicit override > task routing > default
     const resolvedModel = (params.model as ModelId | undefined) ?? (
@@ -139,22 +158,55 @@ class LLMService {
         ? buildBaseMessages(params.prompt, params.systemPrompt ?? BASE_SYSTEM_PROMPT)
         : (() => { throw new Error('[LLMService] Either prompt or messages must be provided.'); })());
 
+    const localTargetModel = activeMode === AIProviderType.LOCAL
+      ? resolveOllamaModelName(resolvedModel, process.env.OLLAMA_MODEL || config.OLLAMA_MODEL)
+      : (resolvedModel ?? 'auto');
+
     // Log the outgoing request (safe fields only)
     console.info(
-      `[LLM] reqId=${requestId} initiating model=${resolvedModel ?? 'auto'} task=${params.task ?? 'none'}`,
+      `[LLM] reqId=${requestId} provider=${activeMode} initiating model=${localTargetModel} task=${params.task ?? 'none'}`,
     );
 
     const startMs = Date.now();
 
     try {
-      const result = await generateWithFallback({
-        model: resolvedModel,
-        messages,
-        temperature: params.temperature,
-        maxTokens: params.maxTokens,
-        requestId,
-        responseSchema: params.responseSchema,
-      });
+      let result: LLMResult;
+
+      if (activeMode !== AIProviderType.AGENTROUTER) {
+        const provider = getAIProvider();
+        const completion = await provider.generateChatCompletion(messages, {
+          model: activeMode === AIProviderType.LOCAL ? localTargetModel : resolvedModel,
+          temperature: params.temperature,
+          maxTokens: params.maxTokens,
+          responseSchema: params.responseSchema,
+          jsonMode: params.jsonMode ?? Boolean(params.responseSchema),
+          timeoutMs: params.timeoutMs,
+          numCtx: params.numCtx,
+        });
+
+        result = {
+          content: completion.response,
+          model: completion.model || localTargetModel,
+          usage: completion.usage
+            ? {
+                inputTokens: completion.usage.promptTokens,
+                outputTokens: completion.usage.completionTokens,
+                totalTokens: completion.usage.totalTokens,
+              }
+            : undefined,
+          requestId,
+          durationMs: Date.now() - startMs,
+        };
+      } else {
+        result = await generateWithFallback({
+          model: resolvedModel,
+          messages,
+          temperature: params.temperature,
+          maxTokens: params.maxTokens,
+          requestId,
+          responseSchema: params.responseSchema,
+        });
+      }
 
       logRequest({
         requestId,
@@ -173,7 +225,7 @@ class LLMService {
 
       logRequest({
         requestId,
-        model: resolvedModel ?? 'unknown',
+        model: localTargetModel,
         task: params.task,
         durationMs,
         success: false,
@@ -185,12 +237,30 @@ class LLMService {
   }
 
   /**
-   * Streams a completion using AgentRouter SSE.
-   *
-   * The application can display tokens progressively via the `onToken` callback
-   * instead of waiting for the full response.
+   * Streams a completion (AgentRouter SSE or provider fallback chunk emission).
    */
   async stream(params: StreamParams): Promise<void> {
+    const activeMode = this.getActiveProviderMode();
+    if (activeMode !== AIProviderType.AGENTROUTER) {
+      const startMs = Date.now();
+      try {
+        const res = await this.generate({
+          model: params.model,
+          task: params.task,
+          prompt: params.prompt,
+          systemPrompt: params.systemPrompt,
+          messages: params.messages,
+          temperature: params.temperature,
+          maxTokens: params.maxTokens,
+        });
+        params.onToken(res.content);
+        params.onDone?.({ model: res.model, durationMs: Date.now() - startMs });
+      } catch (err) {
+        params.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+      return;
+    }
+
     const resolvedModel = (params.model as ModelId | undefined) ?? (
       params.task ? selectModelForTask(params.task) : undefined
     );
@@ -221,10 +291,10 @@ class LLMService {
 }
 
 // ---------------------------------------------------------------------------
-// Singleton export
+// Singleton export (honors AI_PROVIDER=local|groq|gemini|agentrouter)
 // ---------------------------------------------------------------------------
 
-export const llm = new LLMService();
+export const llm = new LLMService({ respectProviderConfig: true });
 
 // Also export the class for testing / DI scenarios
 export { LLMService };

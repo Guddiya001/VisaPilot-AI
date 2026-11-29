@@ -79,7 +79,9 @@ export default function AiChatPage() {
           {statusLoading ? (
             <span className="text-gray-500">Checking Ollama...</span>
           ) : ollamaStatus?.available ? (
-            <span className="text-green-700">Ollama - gemma3:4b ready</span>
+            <span className="text-green-700">
+              Ollama - {ollamaStatus.models?.[0] || 'llama3.2:latest'} ready
+            </span>
           ) : (
             <span className="text-red-600">Ollama disconnected</span>
           )}

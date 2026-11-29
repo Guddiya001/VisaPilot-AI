@@ -1,6 +1,20 @@
-import { ollamaClient } from '../ollama/client';
+import { ollamaClient } from '../ollama/client.ts';
 import type { IAgent, AgentOutput } from '@visapilot/shared';
-import type { AgentContext } from '../types';
+import type { AgentContext } from '../types.ts';
+import { extractAndParseJson } from '../utils/json-parser.ts';
+import { sanitizeHumanResumeText, sanitizeResumeBullets } from '../utils/resume-sanitizer.ts';
+
+const OPTIMIZE_ITERATION_RESPONSE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    improvedSummary: { type: 'string' },
+    improvedSkillsFlat: { type: 'array', items: { type: 'string' } },
+    improvedBullets: { type: 'object' },
+    changes: { type: 'array', items: { type: 'string' } },
+    addedKeywords: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['improvedSummary', 'improvedSkillsFlat', 'improvedBullets', 'changes', 'addedKeywords'],
+};
 import {
   AgentType,
   ATSMatchLevel,
@@ -641,103 +655,96 @@ export class ATSOptimizerAgent implements IAgent {
     const experience = resumeData.experience as Array<Record<string, unknown>> | undefined;
     const skillsFlat = resumeData.skillsFlat as string[] | undefined;
 
-    // Build per-skill placement instructions
+    // Build per-skill placement instructions (ASCII-safe for all runtimes)
     const requiredSkillsTracking = jdAnalysis.requiredSkills
-      .map((s, i) => `  [${i + 1}] "${s}" → must be in improvedSkillsFlat AND ≥1 bullet in improvedBullets`)
+      .slice(0, 12)
+      .map((s, i) => `  [${i + 1}] "${s}" -> put in improvedSkillsFlat AND >=1 bullet in improvedBullets`)
       .join('\n');
 
-    const prompt = `You are an elite ATS resume optimizer. Your SOLE objective is to achieve a 100% ATS score.
+    const compactExpText = (experience || [])
+      .slice(0, 4)
+      .map(
+        (e) =>
+          `[${e.id}] ${String(e.role || '')}:\n${((e.bullets as string[]) || [])
+            .slice(0, 5)
+            .map((b, i) => `  ${i + 1}. ${b}`)
+            .join('\n')}`,
+      )
+      .join('\n');
 
-CURRENT ATS SCORE (target: 100%):
-- Required Skills:  ${currentATSScore.requiredSkills.score}/${currentATSScore.requiredSkills.max}  ← MOST CRITICAL
-- Preferred Skills: ${currentATSScore.preferredSkills.score}/${currentATSScore.preferredSkills.max}
-- Experience Match: ${currentATSScore.experienceMatch.score}/${currentATSScore.experienceMatch.max}
-- Keywords:         ${currentATSScore.keywords.score}/${currentATSScore.keywords.max}
-- Responsibilities: ${currentATSScore.responsibilities.score}/${currentATSScore.responsibilities.max}
-- Education:        ${currentATSScore.education.score}/${currentATSScore.education.max}
-- Formatting:       ${currentATSScore.formatting.score}/${currentATSScore.formatting.max}
-- TOTAL:            ${currentATSScore.normalizedScore}% → must reach 100%
+    const prompt = `Optimize this resume to close the ATS gaps below. Keep verified facts, employers, and metrics truthful.
 
-GAPS TO FIX (all dimensions below max):
-${dimensionGaps.length > 0 ? dimensionGaps.join('\n') : 'Near-perfect — refine keyword density and action verb strength'}
+CURRENT ATS SCORE: ${currentATSScore.normalizedScore}% (Required Skills ${currentATSScore.requiredSkills.score}/${currentATSScore.requiredSkills.max}, Keywords ${currentATSScore.keywords.score}/${currentATSScore.keywords.max})
+GAPS TO FIX:
+${dimensionGaps.length > 0 ? dimensionGaps.join('\n') : 'Refine keyword clarity and active engineering verbs'}
 
 CURRENT RESUME:
-Summary: ${basics?.summary || '(empty)'}
-Skills: ${(skillsFlat || []).join(' | ')}
-Experience Bullets:
-${(experience || []).map(e => `[${e.id}]: ${((e.bullets as string[]) || []).map((b, i) => `  ${i+1}. ${b}`).join('\n')}`).join('\n')}
+Summary: ${(basics?.summary || '(empty)').slice(0, 600)}
+Skills: ${(skillsFlat || []).slice(0, 7).join(' | ')}
+Experience:
+${compactExpText}
 
 TARGET JOB: ${jdAnalysis.jobTitle} at ${jdAnalysis.companyName}
 REQUIRED SKILLS: ${jdAnalysis.requiredSkills.join(', ')}
-PREFERRED SKILLS: ${(jdAnalysis.preferredSkills || []).join(', ')}
-KEY RESPONSIBILITIES: ${jdAnalysis.keyResponsibilities.join('; ')}
+PREFERRED SKILLS: ${(jdAnalysis.preferredSkills || []).slice(0, 10).join(', ')}
+KEY RESPONSIBILITIES: ${jdAnalysis.keyResponsibilities.slice(0, 5).join('; ')}
 
-SKILLS TO INTEGRATE (candidate has these — integrate naturally, they are currently underrepresented):
-${addableSkills.length > 0 ? addableSkills.join(', ') : '(all required skills already present)'}
+INTEGRATE NATURALLY: ${[...addableSkills, ...addableKeywords].slice(0, 15).join(', ') || '(none missing)'}
 
-KEYWORDS TO WEAVE IN: ${addableKeywords.length > 0 ? addableKeywords.join(', ') : '(none missing)'}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PER-SKILL PLACEMENT MANDATE — verify EACH before returning:
+SKILL PLACEMENT:
 ${requiredSkillsTracking}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-RULES (ALL mandatory):
-1. DUAL PLACEMENT: Every required skill → in improvedSkillsFlat category AND ≥1 experience bullet.
-2. NATURAL INTEGRATION: Write tight, factual, cause-and-effect engineering sentences as a senior engineer explains work in a design review ("Built ${jdAnalysis.requiredSkills[0] || 'Go'} microservices...", "Decoupled a monolithic clinical portal into 6 independent React micro-apps using Webpack Module Federation, enabling parallel deployments across teams."). Do NOT keyword-stuff.
-3. NATURAL XYZ IMPACT FORMULA: Every bullet = [Action verb] [what was built/fixed] using [tech stack], which [measurable business or performance outcome]. Minimum 5 bullets per experience.
-4. CONCRETE HUMAN VERBS & BANNED AI BUZZWORDS: Start bullets ONLY with concrete technical actions (Built / Scaled / Migrated / Optimized / Refactored / Designed / Reduced / Automated / Deployed / Wrote / Configured / Decoupled). STRICTLY BAN AI buzzwords: spearheaded, pioneered, orchestrated, delved into, testaments to, dynamic landscape, robustly, seamlessly, leveraging cutting-edge, synergy, revolutionized, mission-critical. Never start with "Worked on" or "Responsible for".
-5. TRUTHFUL METRICS (NO INVENTED %): Include verified scale, throughput, or latency reduction from the candidate profile. If no numeric metric exists, describe concrete architectural scale or latency impact instead of inventing percentages.
-6. SUMMARY: Must include exact job title "${jdAnalysis.jobTitle}", company "${jdAnalysis.companyName}", and 4-5 required skills in a direct, factual engineering tone.
-7. FIRST SKILLS CATEGORY: Must be "Core Languages: [primary language first], ..." leading with the JD’s primary tech.
-8. PREFERRED SKILLS: Include as many preferred skills as possible in matching technical categories (NEVER create an "Additional Skills" line).
-9. RESPONSIBILITIES MATCH: Bullets must reflect the JD’s key responsibilities truthfully.
-10. SELF-VERIFY before returning: Confirm zero banned AI buzzwords appear in any bullet, and every listed skill has bullet evidence.
-11. ROLE PURITY & ZERO IRRELEVANT TECH: If the target role is Frontend/Web Platform, or if technologies like Python, FastAPI, LangGraph, Model Context Protocol (MCP), PyTorch, or Machine Learning are NOT in the JD, STRICTLY PURGE THEM from the summary, skillsFlat, and experience bullets. Replace with verified frontend achievements (Micro-frontends with Webpack Module Federation, React 18/19, Next.js, Core Web Vitals, Lighthouse 62 to 94, 35% bundle reduction, Design Systems, TypeScript, Tailwind CSS, TanStack Query). NEVER mention technologies that do not belong to the target role.
+RULES:
+1. DUAL PLACEMENT: Every required skill appears in improvedSkillsFlat AND >=1 experience bullet.
+2. CONCRETE HUMAN VERBS ONLY (Built, Scaled, Migrated, Optimized, Refactored, Designed, Reduced, Automated, Deployed, Configured, Decoupled). STRICTLY BAN AI buzzwords: spearheaded, pioneered, orchestrated, delved into, dynamic landscape, robustly, seamlessly, cutting-edge, synergy, revolutionized, mission-critical.
+3. SUMMARY: Mention "${jdAnalysis.jobTitle}", "${jdAnalysis.companyName}", and 4-5 required skills.
+4. ROLE PURITY: For Frontend/Web roles without Python/MCP/LangGraph/RAG in the JD, do NOT introduce AI/Python/MCP/LangGraph — use verified React, Next.js, TypeScript, Module Federation, and Core Web Vitals work instead.
+5. Output ASCII-safe text only (write "62 to 94", not Unicode arrows).
 
-Return ONLY valid JSON (no markdown, no extra text):
+Return strictly JSON matching:
 {
-  "improvedSummary": "powerful 3-4 sentence summary with job title, company, primary tech, and 4-5 required skills",
-  "improvedSkillsFlat": ["Category: skill1, skill2, skill3 — 5-7 lines, ALL required skills covered"],
-  "improvedBullets": {
-    "exp-1": ["5-6 bullets: action verb + tech/skill from checklist + quantified metric"],
-    "exp-2": ["5-6 bullets"],
-    "exp-3": ["4-5 bullets"]
-  },
-  "changes": ["precise description of each change and which required skill it addresses"],
-  "addedKeywords": ["exact keywords successfully integrated"]
+  "improvedSummary": "3-4 sentences",
+  "improvedSkillsFlat": ["Category: skill1, skill2, ..."],
+  "improvedBullets": { "exp-1": ["bullet 1", "..."] },
+  "changes": ["what changed"],
+  "addedKeywords": ["keyword1"]
 }`;
 
     try {
       const response = await ollamaClient.generateCompletion(prompt, {
-        temperature: 0.3,
-        maxTokens: 3000,
+        temperature: 0.25,
+        maxTokens: 1100,
+        jsonMode: true,
+        responseSchema: OPTIMIZE_ITERATION_RESPONSE_SCHEMA,
+        timeoutMs: 65_000,
       });
 
-      const jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) return null;
+      const parsed = extractAndParseJson<Record<string, unknown>>(response);
+      if (!parsed || typeof parsed !== 'object') return null;
 
-      const parsed = JSON.parse(jsonMatch[0]);
-
-      // Apply changes to a copy
       const optimized = JSON.parse(JSON.stringify(resumeData));
 
       if (parsed.improvedSummary && optimized.basics) {
-        (optimized.basics as Record<string, string>).summary = String(parsed.improvedSummary);
+        (optimized.basics as Record<string, string>).summary = sanitizeHumanResumeText(
+          String(parsed.improvedSummary),
+        );
       }
 
       if (Array.isArray(parsed.improvedSkillsFlat) && parsed.improvedSkillsFlat.length > 0) {
-        optimized.skillsFlat = parsed.improvedSkillsFlat.map(String);
+        optimized.skillsFlat = parsed.improvedSkillsFlat
+          .map((s) => sanitizeHumanResumeText(String(s)))
+          .filter(Boolean);
       }
 
       if (parsed.improvedBullets && typeof parsed.improvedBullets === 'object') {
         const expArray = optimized.experience as Array<Record<string, unknown>> | undefined;
+        const bulletMap = parsed.improvedBullets as Record<string, unknown>;
         if (expArray) {
           for (const exp of expArray) {
             const expId = String(exp.id || '');
-            const newBullets = parsed.improvedBullets[expId];
+            const newBullets = bulletMap[expId];
             if (Array.isArray(newBullets) && newBullets.length > 0) {
-              exp.bullets = newBullets.map(String);
+              exp.bullets = sanitizeResumeBullets(newBullets.map(String));
             }
           }
         }
@@ -745,8 +752,12 @@ Return ONLY valid JSON (no markdown, no extra text):
 
       return {
         resume: optimized,
-        changes: Array.isArray(parsed.changes) ? parsed.changes.map(String) : ['Resume optimized'],
-        addedKeywords: Array.isArray(parsed.addedKeywords) ? parsed.addedKeywords.map(String) : [],
+        changes: Array.isArray(parsed.changes)
+          ? parsed.changes.map((c) => sanitizeHumanResumeText(String(c)))
+          : ['Resume optimized'],
+        addedKeywords: Array.isArray(parsed.addedKeywords)
+          ? parsed.addedKeywords.map(String)
+          : [],
       };
     } catch {
       return null;

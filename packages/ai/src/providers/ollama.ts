@@ -1,6 +1,15 @@
 import { config } from '@visapilot/config';
-import type { IProvider, CompletionOptions, ChatMessage, CompletionResponse, EmbeddingResponse } from './base';
-import { AIProviderType } from './base';
+import type { IProvider, CompletionOptions, ChatMessage, CompletionResponse, EmbeddingResponse } from './base.ts';
+import { AIProviderType } from './base.ts';
+import { normalizeJsonSchemaForOllama, resolveOllamaModelName } from '../utils/json-parser.ts';
+
+interface OllamaApiResponse {
+  model?: string;
+  response?: string;
+  message?: { role?: string; content?: string };
+  prompt_eval_count?: number;
+  eval_count?: number;
+}
 
 export class OllamaProvider implements IProvider {
   readonly name = 'Ollama';
@@ -10,21 +19,26 @@ export class OllamaProvider implements IProvider {
   private defaultModel: string;
   private embeddingModel: string;
   private timeout: number;
+  private keepAlive: string;
+  private defaultNumCtx: number;
 
   constructor() {
     this.baseUrl = config.OLLAMA_BASE_URL;
     this.defaultModel = config.OLLAMA_MODEL;
     this.embeddingModel = config.OLLAMA_EMBEDDING_MODEL;
     this.timeout = config.OLLAMA_REQUEST_TIMEOUT;
+    this.keepAlive = config.OLLAMA_KEEP_ALIVE || '30m';
+    this.defaultNumCtx = config.OLLAMA_NUM_CTX || 4096;
   }
 
   private async request<T>(
     endpoint: string,
     body: Record<string, unknown>,
+    timeoutMs: number = this.timeout,
   ): Promise<T> {
     const url = `${this.baseUrl}/api/${endpoint}`;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const response = await fetch(url, {
@@ -41,8 +55,8 @@ export class OllamaProvider implements IProvider {
 
       if (endpoint === 'generate') {
         const text = await response.text();
-        const lines = text.trim().split('\n');
-        const responses = lines.map((line) => JSON.parse(line));
+        const lines = text.trim().split('\n').filter(Boolean);
+        const responses = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
         const fullResponse = responses.reduce(
           (acc: Record<string, unknown>, curr: Record<string, unknown>) => ({
             ...curr,
@@ -56,7 +70,7 @@ export class OllamaProvider implements IProvider {
       return (await response.json()) as T;
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
-        throw new Error(`Ollama request timed out after ${this.timeout}ms`);
+        throw new Error(`Ollama request timed out after ${timeoutMs}ms`);
       }
       throw error;
     } finally {
@@ -64,27 +78,68 @@ export class OllamaProvider implements IProvider {
     }
   }
 
+  private buildFormatParam(options: CompletionOptions): unknown {
+    if (options.responseSchema) {
+      return normalizeJsonSchemaForOllama(options.responseSchema);
+    }
+    if (options.jsonMode) {
+      return 'json';
+    }
+    return undefined;
+  }
+
+  private buildOptions(options: CompletionOptions): Record<string, unknown> {
+    return {
+      temperature: options.temperature ?? 0.3,
+      num_predict: options.maxTokens ?? 1536,
+      num_ctx: options.numCtx ?? this.defaultNumCtx,
+      top_p: options.topP ?? 0.9,
+      frequency_penalty: options.frequencyPenalty ?? 0,
+      presence_penalty: options.presencePenalty ?? 0,
+      stop: options.stop,
+    };
+  }
+
+  private extractUsage(res: OllamaApiResponse): CompletionResponse['usage'] | undefined {
+    if (res.prompt_eval_count === undefined && res.eval_count === undefined) {
+      return undefined;
+    }
+    const promptTokens = res.prompt_eval_count ?? 0;
+    const completionTokens = res.eval_count ?? 0;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+    };
+  }
+
   async generateCompletion(
     prompt: string,
     options: CompletionOptions = {},
   ): Promise<CompletionResponse> {
-    const response = await this.request<{ response: string; model: string }>('generate', {
-      model: options.model || this.defaultModel,
+    const targetModel = resolveOllamaModelName(options.model, this.defaultModel);
+    const format = this.buildFormatParam(options);
+    const body: Record<string, unknown> = {
+      model: targetModel,
       prompt,
       stream: false,
-      options: {
-        temperature: options.temperature ?? 0.7,
-        num_predict: options.maxTokens ?? 2048,
-        top_p: options.topP ?? 0.9,
-        frequency_penalty: options.frequencyPenalty ?? 0,
-        presence_penalty: options.presencePenalty ?? 0,
-        stop: options.stop,
-      },
-    });
+      keep_alive: this.keepAlive,
+      options: this.buildOptions(options),
+    };
+    if (format !== undefined) {
+      body.format = format;
+    }
+
+    const response = await this.request<OllamaApiResponse>(
+      'generate',
+      body,
+      options.timeoutMs ?? this.timeout,
+    );
 
     return {
-      response: response.response.trim(),
-      model: response.model,
+      response: (response.response ?? response.message?.content ?? '').trim(),
+      model: response.model || targetModel,
+      usage: this.extractUsage(response),
     };
   }
 
@@ -92,35 +147,46 @@ export class OllamaProvider implements IProvider {
     messages: ChatMessage[],
     options: CompletionOptions = {},
   ): Promise<CompletionResponse> {
-    const response = await this.request<{ response: string; model: string }>('chat', {
-      model: options.model || this.defaultModel,
+    const targetModel = resolveOllamaModelName(options.model, this.defaultModel);
+    const format = this.buildFormatParam(options);
+    const body: Record<string, unknown> = {
+      model: targetModel,
       messages,
       stream: false,
-      options: {
-        temperature: options.temperature ?? 0.7,
-        num_predict: options.maxTokens ?? 2048,
-        top_p: options.topP ?? 0.9,
-        frequency_penalty: options.frequencyPenalty ?? 0,
-        presence_penalty: options.presencePenalty ?? 0,
-        stop: options.stop,
-      },
-    });
+      keep_alive: this.keepAlive,
+      options: this.buildOptions(options),
+    };
+    if (format !== undefined) {
+      body.format = format;
+    }
+
+    const response = await this.request<OllamaApiResponse>(
+      'chat',
+      body,
+      options.timeoutMs ?? this.timeout,
+    );
+
+    // Ollama /api/chat returns response.message.content; support fallback to response.response
+    const content = response.message?.content ?? response.response ?? '';
 
     return {
-      response: response.response.trim(),
-      model: response.model,
+      response: content.trim(),
+      model: response.model || targetModel,
+      usage: this.extractUsage(response),
     };
   }
 
   async generateEmbedding(text: string, model?: string): Promise<EmbeddingResponse> {
+    const embeddingModel = model || this.embeddingModel;
     const response = await this.request<{ embedding: number[] }>('embeddings', {
-      model: model || this.embeddingModel,
+      model: embeddingModel,
       prompt: text,
+      keep_alive: this.keepAlive,
     });
 
     return {
       embedding: response.embedding,
-      model: model || this.embeddingModel,
+      model: embeddingModel,
     };
   }
 
@@ -159,6 +225,15 @@ export class OllamaProvider implements IProvider {
     return data.models.map((m) => m.name);
   }
 
+  private matchesModel(availableModel: string, configuredModel: string): boolean {
+    const a = availableModel.toLowerCase();
+    const c = configuredModel.toLowerCase();
+    if (a === c) return true;
+    const aBase = a.split(':')[0];
+    const cBase = c.split(':')[0];
+    return a === `${c}:latest` || c === `${a}:latest` || (aBase === cBase && !c.includes(':'));
+  }
+
   async healthCheck(): Promise<{
     available: boolean;
     modelLoaded: boolean;
@@ -171,10 +246,9 @@ export class OllamaProvider implements IProvider {
 
     const models = await this.listModels();
     const modelLoaded = models.some(
-      (m) => m.includes(this.defaultModel) || m.includes(this.embeddingModel),
+      (m) => this.matchesModel(m, this.defaultModel) || this.matchesModel(m, this.embeddingModel),
     );
 
     return { available, modelLoaded, models };
   }
 }
-

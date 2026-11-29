@@ -14,8 +14,10 @@ import {
   ChevronRight,
   Loader2,
   FileText,
+  Zap,
 } from 'lucide-react';
 import { API_BASE, jobsApi, applicationsApi } from '@/lib/api';
+import { PrepareAutoApplyModal, type AutoApplyTargetJob } from '@/components/PrepareAutoApplyModal';
 
 interface Job {
   id?: string;
@@ -35,9 +37,10 @@ interface Job {
   sourceUrl?: string;
   url?: string;
   visaSponsorship?: string;
+  visaRelocationSignal?: string;
   visa?: {
     status: string;
-    type?: string[];
+    type?: string[] | string;
     evidence?: string;
   };
   semanticMatch?: number;
@@ -58,12 +61,20 @@ function JobsContent() {
   const [error, setError] = useState('');
   const [page, setPage] = useState(Number(searchParams.get('page')) || 1);
   const [totalPages, setTotalPages] = useState(1);
+  const [autoApplyTarget, setAutoApplyTarget] = useState<AutoApplyTargetJob | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [aiSearchInfo, setAiSearchInfo] = useState<{
     originalQuery?: string;
     enrichedQuery?: string;
     keywords?: string[];
+    queries?: string[];
+    semanticRequirements?: {
+      skills?: string[];
+      roles?: string[];
+      locations?: string[];
+    };
     recommendations?: unknown[];
     ragResults?: unknown[];
   } | null>(null);
@@ -88,6 +99,10 @@ function JobsContent() {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
       }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
 
       const params = new URLSearchParams();
       if (query) params.set('query', query);
@@ -106,7 +121,10 @@ function JobsContent() {
             const parsed = JSON.parse(cached);
             if (parsed && Array.isArray(parsed.data)) {
               // Invalidate stale cache if any job had 0% match when a query was provided
-              const hasBrokenZeroMatches = query && parsed.data.some((j: any) => !j.semanticMatch || j.semanticMatch === 0);
+              const hasBrokenZeroMatches =
+                query &&
+                (parsed.data.length === 0 ||
+                  parsed.data.some((j: any) => !j.semanticMatch || j.semanticMatch === 0));
               if (!hasBrokenZeroMatches) {
                 setJobs(parsed.data);
                 setAiSearchInfo(parsed.meta?.intent || null);
@@ -127,72 +145,144 @@ function JobsContent() {
       setAiSearchInfo(null);
       setIsStreaming(false);
 
-      try {
-        const response = await fetch(`${API_BASE}/jobs?${params.toString()}`);
-        const result = await response.json();
-
-        if (!result.success) {
-          setError(result.meta?.error || result.error || 'Search failed');
-          setLoading(false);
-          return;
+      const finishAndCache = (finalList: Job[], meta: any) => {
+        if (typeof window === 'undefined') return;
+        try {
+          sessionStorage.setItem(cacheKey, JSON.stringify({ data: finalList, meta }));
+        } catch (e) {
+          console.error('Failed to save search cache', e);
         }
-
-        if (result.data && Array.isArray(result.data)) {
-          setJobs(result.data);
-          
-          if (typeof window !== 'undefined') {
+        finalList.forEach((job: Job) => {
+          const url = job.url || job.sourceUrl;
+          if (url && (job.description || job.requirements)) {
             try {
-              sessionStorage.setItem(cacheKey, JSON.stringify({
-                data: result.data,
-                meta: result.meta
+              localStorage.setItem(`jd_${url}`, JSON.stringify({
+                description: job.description || '',
+                requirements: job.requirements || '',
               }));
-            } catch (e) {
-              console.error('Failed to save search cache', e);
-            }
-
-            result.data.forEach((job: Job) => {
-              const url = job.url || job.sourceUrl;
-              if (url && (job.description || job.requirements)) {
-                try {
-                  localStorage.setItem(`jd_${url}`, JSON.stringify({
-                    description: job.description || '',
-                    requirements: job.requirements || ''
-                  }));
-                } catch (e) {
-                  console.warn('LocalStorage quota exceeded. Clearing old jd_ cache.', e);
-                  const keysToRemove: string[] = [];
-                  for (let i = 0; i < localStorage.length; i++) {
-                    const key = localStorage.key(i);
-                    if (key?.startsWith('jd_')) {
-                      keysToRemove.push(key);
-                    }
-                  }
-                  keysToRemove.forEach(k => localStorage.removeItem(k));
-
-                  // Retry saving this specific job
-                  try {
-                    localStorage.setItem(`jd_${url}`, JSON.stringify({
-                      description: job.description || '',
-                      requirements: job.requirements || ''
-                    }));
-                  } catch (retryError) {
-                    console.error('Failed to save to localStorage after clearing cache', retryError);
-                  }
-                }
+            } catch {
+              const keysToRemove: string[] = [];
+              for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (key?.startsWith('jd_')) keysToRemove.push(key);
               }
-            });
+              keysToRemove.forEach((k) => localStorage.removeItem(k));
+            }
+          }
+        });
+      };
+
+      const runStandardFetch = async () => {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        try {
+          const response = await fetch(`${API_BASE}/jobs?${params.toString()}`, {
+            signal: controller.signal,
+          });
+          const result = await response.json();
+
+          if (!result.success) {
+            setError(result.meta?.error || result.error || 'Search failed');
+            setLoading(false);
+            return;
           }
 
-          setAiSearchInfo(result.meta?.intent || null);
-          setPage(result.meta?.page || pg);
-          setTotalPages(result.meta?.totalPages || 1);
+          if (result.data && Array.isArray(result.data)) {
+            setJobs(result.data);
+            finishAndCache(result.data, result.meta);
+            setAiSearchInfo(result.meta?.intent || null);
+            setPage(result.meta?.page || pg);
+            setTotalPages(result.meta?.totalPages || 1);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return;
+          }
+          console.error('Failed to fetch jobs:', err);
+          setError(err instanceof Error ? err.message : 'Network error — is the API running?');
+        } finally {
+          if (abortControllerRef.current === controller) {
+            setLoading(false);
+            setIsStreaming(false);
+          }
         }
-      } catch (err) {
-        console.error('Failed to fetch jobs:', err);
-        setError(err instanceof Error ? err.message : 'Network error — is the API running?');
-      } finally {
-        setLoading(false);
+      };
+
+      // Use live SSE incremental streaming on page 1 when EventSource is available for ~2-4s first jobs
+      if (pg === 1 && typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
+        const es = new EventSource(`${API_BASE}/jobs/stream?${params.toString()}`);
+        eventSourceRef.current = es;
+        setIsStreaming(true);
+        const aggregated: Job[] = [];
+        const seenKeys = new Set<string>();
+        let receivedAnyData = false;
+
+        es.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            if (payload.meta?.intent) {
+              setAiSearchInfo(payload.meta.intent);
+            }
+            const batch: Job[] = Array.isArray(payload.data) ? payload.data : [];
+            if (batch.length > 0) {
+              receivedAnyData = true;
+              for (const j of batch) {
+                const comp = typeof j.company === 'string' ? j.company : j.company?.name || '';
+                const dedupeKey = `${j.url || ''}::${comp}::${j.title}`;
+                if (!seenKeys.has(dedupeKey)) {
+                  seenKeys.add(dedupeKey);
+                  aggregated.push(j);
+                }
+              }
+              const sorted = [...aggregated].sort(
+                (a, b) => (b.semanticMatch || 0) - (a.semanticMatch || 0),
+              );
+              setJobs(sorted);
+              setLoading(false);
+            }
+
+            if (payload.done || payload.meta?.completed) {
+              es.close();
+              if (eventSourceRef.current === es) {
+                eventSourceRef.current = null;
+              }
+              setIsStreaming(false);
+              if (aggregated.length === 0) {
+                // Fall back to standard /jobs (includes DB fallback + full query)
+                void runStandardFetch();
+              } else {
+                setLoading(false);
+                finishAndCache(
+                  [...aggregated].sort((a, b) => (b.semanticMatch || 0) - (a.semanticMatch || 0)),
+                  payload.meta,
+                );
+                setPage(1);
+                setTotalPages(Math.max(1, Math.ceil(aggregated.length / 20)));
+              }
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        es.onerror = () => {
+          es.close();
+          if (eventSourceRef.current === es) {
+            eventSourceRef.current = null;
+          }
+          setIsStreaming(false);
+          if (!receivedAnyData) {
+            void runStandardFetch();
+          } else {
+            setLoading(false);
+            finishAndCache(aggregated, { intent: aiSearchInfo });
+          }
+        };
+        return;
       }
+
+      await runStandardFetch();
     },
     [],
   );
@@ -302,6 +392,9 @@ function JobsContent() {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
       }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -330,11 +423,29 @@ function JobsContent() {
         <div className="bg-slate-50 rounded-xl border border-slate-200 p-4">
           <h2 className="text-sm font-semibold text-slate-900">AI Search insights</h2>
           <p className="text-sm text-slate-600 mt-2">
-            Enriched query: <span className="font-medium text-slate-800">{aiSearchInfo.enrichedQuery || aiSearchInfo.originalQuery}</span>
+            Enriched query:{' '}
+            <span className="font-medium text-slate-800">
+              {aiSearchInfo.enrichedQuery ||
+                aiSearchInfo.queries?.[0] ||
+                aiSearchInfo.originalQuery}
+            </span>
           </p>
-          {aiSearchInfo.keywords?.length ? (
+          {(aiSearchInfo.keywords?.length ||
+            aiSearchInfo.semanticRequirements?.skills?.length) ? (
             <p className="text-sm text-slate-600 mt-1">
-              Keywords: <span className="font-medium text-slate-800">{aiSearchInfo.keywords.join(', ')}</span>
+              Keywords:{' '}
+              <span className="font-medium text-slate-800">
+                {(
+                  aiSearchInfo.keywords?.length
+                    ? aiSearchInfo.keywords
+                    : aiSearchInfo.semanticRequirements?.skills || []
+                ).join(', ')}
+              </span>
+            </p>
+          ) : null}
+          {aiSearchInfo.semanticRequirements?.locations?.length ? (
+            <p className="text-xs text-slate-500 mt-1">
+              Target regions: {aiSearchInfo.semanticRequirements.locations.slice(0, 6).join(', ')}
             </p>
           ) : null}
           <div className="flex flex-wrap gap-3 mt-3 text-xs text-slate-500">
@@ -384,7 +495,12 @@ function JobsContent() {
               onChange={(e) => setCountryFilter(e.target.value)}
               className="w-full rounded-lg border border-gray-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
             >
-              <option value="">All countries</option>
+              <option value="">All countries &amp; hubs</option>
+              <option value="Worldwide">🌍 Worldwide / Relocation</option>
+              <option value="Europe">🇪🇺 Europe</option>
+              <option value="EMEA">🌐 EMEA</option>
+              <option value="APAC">🌏 APAC</option>
+              <option value="DACH">🇩🇪 DACH</option>
               <option value="United States">🇺🇸 United States</option>
               <option value="United Kingdom">🇬🇧 United Kingdom</option>
               <option value="Germany">🇩🇪 Germany</option>
@@ -468,6 +584,13 @@ function JobsContent() {
         </div>
       )}
 
+      {isStreaming && jobs.length > 0 && (
+        <div className="flex items-center gap-2 rounded-lg border border-primary-100 bg-primary-50/70 px-3 py-2 text-xs font-medium text-primary-700">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Streaming additional international relocation &amp; sponsor boards ({jobs.length} loaded)...
+        </div>
+      )}
+
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
           {error}
@@ -538,12 +661,26 @@ function JobsContent() {
                       {job.type && (
                         <span className="text-xs bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full">{job.type}</span>
                       )}
-                      {job.visa?.status && job.visa.status !== 'NO_SPONSORSHIP' && (
-                        <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
-                          <Globe className="w-3 h-3" /> Visa: {job.visa.status}
+                      {(job.visaRelocationSignal || (job.visa?.status && job.visa.status !== 'NO_SPONSORSHIP')) && (
+                        <span
+                          className={`text-xs px-2 py-0.5 rounded-full font-medium flex items-center gap-1 ${
+                            job.visaRelocationSignal === 'No Sponsorship' ||
+                            job.visa?.status === 'NOT_SUPPORTED'
+                              ? 'bg-gray-100 text-gray-600'
+                              : job.visaRelocationSignal === 'Check JD' ||
+                                  job.visa?.status === 'UNCLEAR'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-green-100 text-green-700'
+                          }`}
+                        >
+                          <Globe className="w-3 h-3" />{' '}
+                          {job.visaRelocationSignal ||
+                            (job.visa?.status === 'CONFIRMED'
+                              ? `Visa: ${Array.isArray(job.visa.type) ? job.visa.type.join(', ') : job.visa.type || 'Sponsored'}`
+                              : `Visa: ${job.visa?.status}`)}
                         </span>
                       )}
-                      {!job.visa && job.visaSponsorship && job.visaSponsorship !== 'DOES_NOT_SPONSOR' && (
+                      {!job.visa && !job.visaRelocationSignal && job.visaSponsorship && job.visaSponsorship !== 'DOES_NOT_SPONSOR' && (
                         <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
                           <Globe className="w-3 h-3" /> Visa Sponsorship
                         </span>
@@ -614,6 +751,25 @@ function JobsContent() {
                         </>
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAutoApplyTarget({
+                          id: job.id,
+                          title: job.title,
+                          company: companyName,
+                          location: job.location,
+                          country: job.country,
+                          description: job.description,
+                          applyUrl: job.url || job.sourceUrl,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 hover:border-emerald-300 transition-all shadow-2xs"
+                      title="Extract ATS form fields and prepare AI answers"
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                      Auto-Apply
+                    </button>
                     <a
                       href={job.url || job.sourceUrl || '#'}
                       target="_blank"
@@ -678,6 +834,12 @@ function JobsContent() {
           </div>
         </div>
       )}
+
+      <PrepareAutoApplyModal
+        isOpen={Boolean(autoApplyTarget)}
+        onClose={() => setAutoApplyTarget(null)}
+        job={autoApplyTarget}
+      />
     </div>
   );
 }

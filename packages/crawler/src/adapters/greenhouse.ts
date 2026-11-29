@@ -2,6 +2,7 @@ import { JobSource, JobType, WorkMode } from '@visapilot/shared';
 import type { SearchFilters, Job } from '@visapilot/shared';
 import { BaseCrawlerAdapter } from './base.ts';
 import type { CrawledJob } from '../types';
+import { orderBoardsForCountries } from '../discovery/known-sponsors.ts';
 
 interface GreenhouseJob {
   id: number;
@@ -49,18 +50,18 @@ export class GreenhouseAdapter extends BaseCrawlerAdapter {
   }
 
   async *searchJobs(filters: SearchFilters): AsyncGenerator<Job> {
+    const orderedBoards = orderBoardsForCountries(this.boardTokens, filters.countries);
     const results = await this.mapWithConcurrency(
-      this.boardTokens,
+      orderedBoards,
       8,
       async (token): Promise<Job[]> => {
         const boardUrl = `https://boards-api.greenhouse.io/v1/boards/${token}`;
         try {
-          const url = `${boardUrl}/jobs?page=1&per_page=50&content=true`;
-          const response = await this.makeRequest(url);
-          if (!response.ok) return [];
-          const data = (await response.json()) as { jobs: GreenhouseJob[] };
-
-          if (!data.jobs || data.jobs.length === 0) {
+          const url = `${boardUrl}/jobs?page=1&per_page=80&content=true`;
+          const { ok, data } = await this.fetchJsonCached<{ jobs?: GreenhouseJob[] }>(url, {
+            signal: filters.signal,
+          });
+          if (!ok || !data?.jobs || data.jobs.length === 0) {
             return [];
           }
 

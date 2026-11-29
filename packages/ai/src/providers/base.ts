@@ -17,6 +17,9 @@ export interface CompletionOptions {
   presencePenalty?: number;
   stop?: string[];
   responseSchema?: Record<string, unknown>;
+  jsonMode?: boolean;
+  timeoutMs?: number;
+  numCtx?: number;
 }
 
 export interface ChatMessage {

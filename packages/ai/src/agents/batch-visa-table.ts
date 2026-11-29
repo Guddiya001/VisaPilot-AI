@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { config } from '@visapilot/config';
 import {
   classifySponsorshipTwoTier,
   scoreJobTokenizedRelevance,
@@ -7,6 +8,7 @@ import type { SponsorshipCategory, TwoTierVisaClassification } from '@visapilot/
 import { MODELS } from '../ai/models.ts';
 import { llm } from '../ai/llm-service.ts';
 import type { GenerateParams, LLMResult } from '../ai/llm-service.ts';
+import { extractAndParseJson } from '../utils/json-parser.ts';
 
 export const VISA_RELOCATION_SIGNALS = [
   'Visa Sponsored',
@@ -102,6 +104,8 @@ export interface BatchQueryContext {
   skills?: string[];
   targetCountries?: string[];
   requiresVisa?: boolean;
+  /** Remaining milliseconds budget allocated by caller; <6000ms triggers instant deterministic fallback. */
+  timeoutBudgetMs?: number;
 }
 
 export interface BatchLLMClient {
@@ -279,12 +283,62 @@ function sortRows(rows: FastVisaTableRow[]): FastVisaTableRow[] {
   });
 }
 
+function normalizeVisaRelocationSignal(value: unknown): VisaRelocationSignal | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if ((VISA_RELOCATION_SIGNALS as readonly string[]).includes(trimmed)) {
+    return trimmed as VisaRelocationSignal;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('no sponsor') || lower === 'no_sponsorship' || lower === 'not_supported') {
+    return 'No Sponsorship';
+  }
+  if (lower.includes('relocat')) {
+    return 'Relocation Provided';
+  }
+  if (lower.includes('silent') || lower.includes('known sponsor')) {
+    return 'Known Sponsor (Silent)';
+  }
+  if (lower.includes('sponsor') || lower === 'confirmed' || lower === 'visa_sponsored') {
+    return 'Visa Sponsored';
+  }
+  if (lower.includes('check') || lower.includes('unclear') || lower.includes('unknown')) {
+    return 'Check JD';
+  }
+  return undefined;
+}
+
+function normalizeRawLLMBatch(parsed: unknown): unknown {
+  const obj = Array.isArray(parsed)
+    ? { rows: parsed }
+    : (parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {});
+  const rawRows = Array.isArray(obj.rows) ? obj.rows : [];
+  return {
+    rows: rawRows
+      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+      .map((row) => {
+        const idxNum = typeof row.idx === 'string' ? parseInt(row.idx, 10) : Number(row.idx);
+        const scoreNum =
+          typeof row.matchScore === 'string' ? parseFloat(row.matchScore) : Number(row.matchScore);
+        return {
+          idx: Number.isFinite(idxNum) ? Math.max(0, Math.round(idxNum)) : -1,
+          jobTitle: typeof row.jobTitle === 'string' ? row.jobTitle : undefined,
+          company: typeof row.company === 'string' ? row.company : undefined,
+          locationCountry: typeof row.locationCountry === 'string' ? row.locationCountry : undefined,
+          visaRelocationSignal: normalizeVisaRelocationSignal(row.visaRelocationSignal),
+          matchScore: Number.isFinite(scoreNum)
+            ? Math.min(100, Math.max(0, scoreNum))
+            : undefined,
+          directApplyUrl: typeof row.directApplyUrl === 'string' ? row.directApplyUrl : undefined,
+        };
+      })
+      .filter((row) => row.idx >= 0),
+  };
+}
+
 function parseJsonPayload(rawContent: string): unknown {
-  const trimmed = rawContent.trim();
-  const codeBlockMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  const jsonCandidate = codeBlockMatch ? codeBlockMatch[1].trim() : trimmed;
-  const parsed = JSON.parse(jsonCandidate);
-  return Array.isArray(parsed) ? { rows: parsed } : parsed;
+  const parsed = extractAndParseJson<unknown>(rawContent);
+  return normalizeRawLLMBatch(parsed);
 }
 
 function sanitizeMarkdownCell(value: string | number): string {
@@ -318,6 +372,9 @@ export function renderVisaMarkdownTable(rows: readonly FastVisaTableRow[]): stri
  * fallback runs in <2ms, keeping total search latency well under 60s.
  */
 const LLM_EXTRACTION_TIMEOUT_MS = 12_000;
+const LOCAL_LLM_EXTRACTION_TIMEOUT_MS = 28_000;
+const MIN_LLM_BUDGET_MS = 6_000;
+const LOCAL_MAX_BATCH_ITEMS = 6;
 
 /**
  * Extracts and ranks a structured visa table across a batch of jobs in a single LLM call,
@@ -344,44 +401,76 @@ export async function extractFastVisaTableBatch(
     baselines.map((b) => b.row.directApplyUrl).filter((url) => url.length > 0),
   );
 
-  const compactPayload = baselines.map((b) => ({
+  const isLocalRuntime =
+    llmClient === llm && (process.env.AI_PROVIDER || config.AI_PROVIDER) === 'local';
+  const selectedBaselines = isLocalRuntime
+    ? [...baselines]
+        .sort((a, b) => b.row.matchScore - a.row.matchScore)
+        .slice(0, LOCAL_MAX_BATCH_ITEMS)
+    : baselines;
+  const snippetLen = isLocalRuntime ? 140 : 260;
+
+  const compactPayload = selectedBaselines.map((b) => ({
     idx: b.idx,
     title: b.row.jobTitle,
     company: b.row.company,
     location: b.row.locationCountry,
     applyUrl: b.row.directApplyUrl,
     preSignal: b.row.visaRelocationSignal,
-    snippet: b.snippet,
+    baseScore: b.row.matchScore,
+    snippet: b.snippet.slice(0, snippetLen),
   }));
 
   const prompt = [
     `Target Role Query: "${queryContext.query || 'Software Engineer'}"`,
-    queryContext.skills?.length ? `Candidate Skills: ${queryContext.skills.join(', ')}` : '',
+    queryContext.skills?.length ? `Candidate Skills: ${queryContext.skills.slice(0, 10).join(', ')}` : '',
     queryContext.targetCountries?.length
-      ? `Target Countries: ${queryContext.targetCountries.join(', ')}`
+      ? `Target Countries: ${queryContext.targetCountries.slice(0, 6).join(', ')}`
       : '',
-    `Evaluate all ${compactPayload.length} jobs in ONE JSON object {"rows": [...]} preserving exact idx and directApplyUrl:`,
+    `Evaluate all ${compactPayload.length} jobs in ONE JSON object {"rows": [...]}, preserving idx and directApplyUrl verbatim, and scoring matchScore on a 0-100 scale anchored to baseScore (0-30 if No Sponsorship when visa required):`,
     JSON.stringify(compactPayload),
   ]
     .filter(Boolean)
     .join('\n');
 
+  const defaultTimeoutBudgetMs = isLocalRuntime
+    ? LOCAL_LLM_EXTRACTION_TIMEOUT_MS
+    : LLM_EXTRACTION_TIMEOUT_MS;
+  const timeoutBudgetMs =
+    typeof queryContext.timeoutBudgetMs === 'number'
+      ? Math.min(defaultTimeoutBudgetMs, Math.max(0, queryContext.timeoutBudgetMs))
+      : defaultTimeoutBudgetMs;
+
+  if (timeoutBudgetMs < MIN_LLM_BUDGET_MS) {
+    const fallbackRows = sortRows(baselines.map((b) => b.row));
+    return {
+      rows: fallbackRows,
+      markdownTable: renderVisaMarkdownTable(fallbackRows),
+      usedFallback: true,
+      llmDurationMs: 0,
+      modelUsed: 'deterministic-fallback',
+      restoredUrlsCount: 0,
+    };
+  }
+
   try {
     const llmPromise = llmClient.generate({
       task: 'fast-extraction',
-      model: MODELS.MINIMAX_M3,
+      model: isLocalRuntime ? undefined : MODELS.MINIMAX_M3,
       prompt,
       systemPrompt: BATCH_TABLE_SYSTEM_PROMPT,
       temperature: 0.1,
-      maxTokens: 4096,
+      maxTokens: isLocalRuntime ? 512 : 4096,
       responseSchema: FAST_VISA_TABLE_RESPONSE_SCHEMA,
+      jsonMode: true,
+      timeoutMs: Math.max(1_000, timeoutBudgetMs - 1000),
     });
 
     let timeoutId: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(
-        () => reject(new Error(`LLM extraction timed out after ${LLM_EXTRACTION_TIMEOUT_MS}ms`)),
-        LLM_EXTRACTION_TIMEOUT_MS,
+        () => reject(new Error(`LLM extraction timed out after ${timeoutBudgetMs}ms`)),
+        timeoutBudgetMs,
       );
     });
 
@@ -432,15 +521,22 @@ export async function extractFastVisaTableBatch(
         safeSignal = baseline.row.visaRelocationSignal;
       }
 
+      const normalizedScore =
+        item.matchScore !== undefined
+          ? Math.round(Math.min(100, Math.max(0, item.matchScore)))
+          : baseline.row.matchScore;
+      // Guard against small local models accidentally returning 0/1 boolean-scale scores for high-match jobs
+      const safeMatchScore =
+        normalizedScore <= 1 && baseline.row.matchScore >= 50 && safeSignal !== 'No Sponsorship'
+          ? baseline.row.matchScore
+          : normalizedScore;
+
       byIdx.set(item.idx, {
         jobTitle: (item.jobTitle || baseline.row.jobTitle).trim(),
         company: (item.company || baseline.row.company).trim(),
         locationCountry: (item.locationCountry || baseline.row.locationCountry).trim(),
         visaRelocationSignal: safeSignal,
-        matchScore:
-          item.matchScore !== undefined
-            ? Math.round(Math.min(100, Math.max(0, item.matchScore)))
-            : baseline.row.matchScore,
+        matchScore: safeMatchScore,
         directApplyUrl: safeUrl,
       });
     }

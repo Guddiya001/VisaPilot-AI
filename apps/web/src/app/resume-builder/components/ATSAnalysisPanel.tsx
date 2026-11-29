@@ -16,6 +16,7 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
   const [loading, setLoading] = useState(false);
   const [tailoring, setTailoring] = useState(false);
   const [tailorSuccess, setTailorSuccess] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [results, setResults] = useState<any>(null);
 
   // Selection & persistence state for Important Missing
@@ -58,29 +59,19 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
     if (!jobDescription.trim()) return;
 
     setLoading(true);
+    setAnalysisError(null);
     setAddFeedback(null);
     try {
       const text = getResumeText();
       const res = await aiApi.analyzeResume(text, jobDescription);
+      if (res.success === false) {
+        setAnalysisError(res.error || 'Resume analysis failed. Please check the job description.');
+        return;
+      }
       setResults(res.data || res);
     } catch (error) {
       console.error('Failed to analyze resume:', error);
-      setResults({
-        score: 75,
-        categories: {
-          keyword: 80,
-          experience: 70,
-          education: 90,
-          skills: 60,
-        },
-        matchedKeywords: ['React', 'TypeScript', 'Node.js'],
-        missingKeywords: ['GraphQL', 'AWS', 'Docker'],
-        suggestions: [
-          'Add more quantifiable metrics to your recent role.',
-          'Include cloud technologies if you have experience with them.',
-          'Tailor your summary to mention the specific job title.',
-        ],
-      });
+      setAnalysisError('Unable to reach AI analysis service.');
     } finally {
       setLoading(false);
     }
@@ -134,6 +125,7 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
     if (!jobDescription.trim()) return;
     setTailoring(true);
     setTailorSuccess(false);
+    setAnalysisError(null);
 
     try {
       const text = getResumeText();
@@ -153,13 +145,29 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
           },
         });
         setTailorSuccess(true);
+      } else {
+        setAnalysisError(res.error || 'Auto-tailoring failed. Please ensure the JD is at least 150 characters.');
       }
     } catch (err) {
       console.error('Failed to tailor resume:', err);
+      setAnalysisError('Network error while tailoring resume.');
     } finally {
       setTailoring(false);
     }
   };
+
+  const categoryBreakdown = useMemo(() => {
+    if (!results) return null;
+    if (results.categories && typeof results.categories === 'object') {
+      return results.categories as Record<string, number>;
+    }
+    const entries: Record<string, number> = {};
+    if (typeof results.keywordMatch === 'number') entries.keyword = results.keywordMatch;
+    if (typeof results.experienceMatch === 'number') entries.experience = results.experienceMatch;
+    if (typeof results.educationMatch === 'number') entries.education = results.educationMatch;
+    if (typeof results.skillsMatch === 'number') entries.skills = results.skillsMatch;
+    return Object.keys(entries).length > 0 ? entries : null;
+  }, [results]);
 
   if (!isOpen) return null;
 
@@ -212,6 +220,13 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
               </div>
             )}
 
+            {analysisError && (
+              <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg flex items-center gap-2 mt-1 animate-fade-in">
+                <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0" />
+                <span>{analysisError}</span>
+              </div>
+            )}
+
             {addFeedback && (
               <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg flex items-center gap-2 animate-fade-in shadow-xs">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
@@ -240,21 +255,21 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
               </div>
 
               {/* Categories */}
-              {results.categories && (
+              {categoryBreakdown && (
                 <div className="flex flex-col gap-2.5">
                   <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
                     Category Breakdown
                   </h3>
-                  {Object.entries(results.categories).map(([key, value]) => (
+                  {Object.entries(categoryBreakdown).map(([key, value]) => (
                     <div key={key} className="flex flex-col gap-1">
                       <div className="flex justify-between text-xs font-medium text-gray-600">
                         <span className="capitalize">{key}</span>
-                        <span>{value as number}%</span>
+                        <span>{Math.round(Number(value) || 0)}%</span>
                       </div>
                       <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
                         <div
                           className="h-full bg-primary-500 rounded-full"
-                          style={{ width: `${value}%` }}
+                          style={{ width: `${Math.min(100, Math.max(0, Number(value) || 0))}%` }}
                         />
                       </div>
                     </div>
