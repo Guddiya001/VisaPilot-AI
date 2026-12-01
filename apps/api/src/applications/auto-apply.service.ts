@@ -1,4 +1,4 @@
-import { Injectable, Logger, Inject, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, Inject, NotFoundException, Optional } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import { InjectQueue } from '@nestjs/bullmq';
 import { getPrismaClient } from '@visapilot/database';
@@ -6,6 +6,7 @@ import type { AutoApplyJob, ApplicationPackage } from '@visapilot/shared';
 import { AutoApplyStatus, QUEUE_AUTO_APPLY, ApplicationPackageStatus, JobSource, WorkMode, JobType } from '@visapilot/shared';
 import { generatePlaywrightRunnerScript, type AutoFillPlan } from '@visapilot/crawler';
 import { ApplicationPackageService } from './application-package.service';
+import { ResumesService } from '../resumes/resumes.service';
 
 /**
  * Auto Apply Service
@@ -19,6 +20,7 @@ export class AutoApplyService {
   constructor(
     @InjectQueue(QUEUE_AUTO_APPLY) private readonly autoApplyQueue: Queue,
     private readonly packageService: ApplicationPackageService,
+    @Optional() private readonly resumesService?: ResumesService,
   ) {}
 
   private readonly db = getPrismaClient();
@@ -188,8 +190,30 @@ export class AutoApplyService {
     }
 
     const plan = payload.autofillPlan as AutoFillPlan | undefined;
-    const playwrightScript = plan ? generatePlaywrightRunnerScript(plan) : undefined;
-    const hasPreparedPlan = Boolean(plan);
+    const tailoredResumePdfUrl = `/api/v1/resumes/${encodeURIComponent(resolvedJobId)}/tailored.pdf`;
+    let localPdfPath: string | undefined;
+
+    if (this.resumesService && pkg?.tailoredResume && typeof pkg.tailoredResume === 'object') {
+      try {
+        const rendered = await this.resumesService.materializeJobPdf(
+          resolvedJobId,
+          pkg.tailoredResume as Record<string, any>,
+          { targetCountry: payload.jobContext?.country },
+        );
+        localPdfPath = rendered.filePath;
+      } catch {
+        // ignore non-critical pdf pre-render failures during queueing
+      }
+    }
+
+    const normalizedPlan = plan
+      ? {
+          ...plan,
+          resumePdfPath: localPdfPath || plan.resumePdfPath || tailoredResumePdfUrl,
+        }
+      : undefined;
+    const playwrightScript = normalizedPlan ? generatePlaywrightRunnerScript(normalizedPlan) : undefined;
+    const hasPreparedPlan = Boolean(normalizedPlan);
 
     const jobRecord = await this.db.autoApplyJob.create({
       data: {
@@ -199,10 +223,12 @@ export class AutoApplyService {
         answers: hasPreparedPlan
           ? ({
               formAnswers: payload.formAnswers || {},
-              autofillPlan: payload.autofillPlan,
+              autofillPlan: normalizedPlan,
               playwrightScript,
+              tailoredResumePdfUrl,
+              localPdfPath,
             } as any)
-          : {},
+          : { tailoredResumePdfUrl, localPdfPath },
         logs: [
           {
             ts: new Date().toISOString(),

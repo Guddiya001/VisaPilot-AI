@@ -72,6 +72,10 @@ function wrapText(text: string, maxCharsPerLine: number = 95): string[] {
   return lines;
 }
 
+export interface PdfRenderOptions {
+  pageSize?: 'A4' | 'Letter';
+}
+
 /**
  * Pure TypeScript ATS-Safe PDF Document Builder
  * Generates standards-compliant PDF 1.4 documents without native binary dependencies.
@@ -80,13 +84,17 @@ export class ResumePdfDocument {
   private pages: string[] = [];
   private currentPageOps: string[] = [];
   private currentY: number = 800;
-  private readonly pageHeight: number = 841.89; // A4 height in pt
-  private readonly pageWidth: number = 595.28;  // A4 width in pt
+  private readonly pageHeight: number;
+  private readonly pageWidth: number;
   private readonly leftMargin: number = 40;
-  private readonly rightMargin: number = 555;
+  private readonly rightMargin: number;
   private readonly bottomMargin: number = 40;
 
-  constructor() {
+  constructor(options: PdfRenderOptions = {}) {
+    const isLetter = options.pageSize === 'Letter';
+    this.pageWidth = isLetter ? 612 : 595.28;
+    this.pageHeight = isLetter ? 792 : 841.89;
+    this.rightMargin = this.pageWidth - 40;
     this.newPage();
   }
 
@@ -312,8 +320,12 @@ export class ResumePdfDocument {
 /**
  * Generates an ATS-compliant PDF resume from structured data.
  */
-export function generateResumePdf(data: ResumePdfData, outputPath?: string): Buffer {
-  const doc = new ResumePdfDocument();
+export function generateResumePdf(
+  data: ResumePdfData,
+  outputPath?: string,
+  options: PdfRenderOptions = {},
+): Buffer {
+  const doc = new ResumePdfDocument(options);
 
   // 1. Header
   doc.renderHeader(data.basics);

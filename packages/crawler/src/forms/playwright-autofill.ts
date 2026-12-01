@@ -200,8 +200,35 @@ export function generatePlaywrightRunnerScript(plan: AutoFillPlan): string {
 // Usage: npm install playwright && node auto-apply-runner.mjs
 import { chromium } from 'playwright';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 const PLAN = ${safePlanJson};
+const API_BASE_URL = process.env.VISAPILOT_API_URL || 'http://localhost:4000';
+
+async function resolveResumeFile(candidatePathOrUrl) {
+  const override = process.env.RESUME_PDF_PATH;
+  if (override && fs.existsSync(override)) return override;
+  const raw = String(candidatePathOrUrl || PLAN.resumePdfPath || '').trim();
+  if (!raw) return null;
+  if (fs.existsSync(raw)) return raw;
+  const targetUrl = raw.startsWith('http')
+    ? raw
+    : raw.startsWith('/')
+      ? API_BASE_URL.replace(/\\/$/, '') + raw
+      : null;
+  if (!targetUrl) return null;
+  try {
+    const res = await fetch(targetUrl);
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    const outPath = path.join(os.tmpdir(), 'visapilot-tailored-resume.pdf');
+    fs.writeFileSync(outPath, buf);
+    return outPath;
+  } catch {
+    return null;
+  }
+}
 
 async function run() {
   if (!PLAN.applyUrl || !PLAN.applyUrl.startsWith('http')) {
@@ -218,7 +245,7 @@ async function run() {
       const locator = page.locator(step.selector).first();
       await locator.waitFor({ state: 'attached', timeout: 4000 });
       if (step.action === 'upload') {
-        const resumeFile = process.env.RESUME_PDF_PATH || step.value;
+        const resumeFile = await resolveResumeFile(step.value);
         if (resumeFile && fs.existsSync(resumeFile)) {
           await locator.setInputFiles(resumeFile);
           console.log('[VisaPilot] Uploaded resume:', resumeFile);

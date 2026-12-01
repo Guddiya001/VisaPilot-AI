@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useResume, saveStoredSkills, getStoredSkills } from '../context';
 import { X, Loader2, Plus, CheckCircle2, AlertCircle, Database, Sparkles, Check } from 'lucide-react';
 import { aiApi } from '@/lib/api';
+import { ResumeCriticPanel } from './ResumeCriticPanel';
 
 interface ATSAnalysisPanelProps {
   isOpen: boolean;
@@ -416,6 +417,20 @@ export function ATSAnalysisPanel({ isOpen, onClose }: ATSAnalysisPanelProps) {
               )}
             </div>
           )}
+
+          {/* Multi-Persona Recruiter / HR / Critic Audit & One-Click Fix */}
+          <ResumeCriticPanel
+            resumeData={data as unknown as Record<string, unknown>}
+            resumeContent={getResumeText()}
+            jobDescription={jobDescription}
+            onApplyFixes={(fixed) => {
+              if (fixed.fixedResumeData) {
+                dispatch({ type: 'SET_ALL', payload: fixed.fixedResumeData as any });
+              }
+              setAddFeedback(`Applied ${fixed.changes.length} Recruiter/HR/Critic fix(es).`);
+              setTimeout(() => setAddFeedback(null), 5000);
+            }}
+          />
         </div>
       </div>
     </>

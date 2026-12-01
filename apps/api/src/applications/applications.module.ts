@@ -8,10 +8,12 @@ import { ApplicationPackageService } from './application-package.service';
 import { AutoApplyController } from './auto-apply.controller';
 import { AutoApplyService } from './auto-apply.service';
 import { AiModule } from '../ai/ai.module';
+import { ResumesModule } from '../resumes/resumes.module';
 
 @Module({
   imports: [
     AiModule,
+    ResumesModule,
     BullModule.registerQueue({
       name: QUEUE_AUTO_APPLY,
     }),

@@ -886,6 +886,40 @@ Requirements:
       expect(cleaned.experience[0].bullets[0]).not.toMatch(/orchestrated|seamlessly/i);
       expect(cleaned.achievements[0]).toContain('62 to 94');
     });
+
+    it('applies targetCountry localization (NL, DE, CA, SG), pageBudget, and pre-render validation with 0 discrepancies', async () => {
+      const result = await aiService.generateFullResume({
+        jobDescription: sampleJobDescription,
+        jobTitle: 'Senior Backend Platform Engineer',
+        companyName: 'Adyen',
+        targetCountry: 'SG',
+        pageBudget: '1-page',
+      });
+
+      expect(result.success).toBe(true);
+      const data = result.data!;
+      expect(data.validationReport).toBeDefined();
+      expect(data.validationReport.passed).toBe(true);
+      expect(data.validationReport.metricDiscrepancies).toHaveLength(0);
+      expect(data.validationReport.ungroundedSkills).toHaveLength(0);
+      expect(data.resumeData.metadata.targetCountry).toBe('SG');
+      expect(data.resumeData.metadata.pageSize).toBe('A4');
+      expect(data.resumeData.metadata.pageBudget).toBe('1-page');
+      expect(data.resumeData.basics.location).toMatch(/EP Sponsorship/i);
+
+      const caResult = await aiService.generateFullResume({
+        jobDescription: sampleJobDescription,
+        jobTitle: 'Senior Backend Platform Engineer',
+        companyName: 'Shopify',
+        targetCountry: 'CA',
+        pageBudget: '2-page',
+      });
+
+      expect(caResult.success).toBe(true);
+      expect(caResult.data!.resumeData.metadata.targetCountry).toBe('CA');
+      expect(caResult.data!.resumeData.metadata.pageSize).toBe('Letter');
+      expect(caResult.data!.resumeData.basics.location).toMatch(/Canada Relocation/i);
+    });
   });
 });
 

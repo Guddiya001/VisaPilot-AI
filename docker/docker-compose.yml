@@ -72,6 +72,8 @@ services:
       REDIS_URL: redis://redis:6379
       OLLAMA_BASE_URL: http://ollama:11434
       CORS_ORIGIN: http://localhost:3001
+    volumes:
+      - uploads_data:/app/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,6 +114,8 @@ services:
       DATABASE_URL: postgresql://visapilot:visapilot@postgres:5432/visapilot
       REDIS_URL: redis://redis:6379
       OLLAMA_BASE_URL: http://ollama:11434
+    volumes:
+      - uploads_data:/app/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -124,4 +128,5 @@ volumes:
   postgres_data:
   redis_data:
   ollama_data:
+  uploads_data:
 

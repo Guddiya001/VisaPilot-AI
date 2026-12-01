@@ -14,6 +14,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ApplicationsService } from './applications.service';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { Public } from '../common/decorators/public.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { ApplicationStatus } from '@visapilot/shared';
 
@@ -45,7 +46,7 @@ export class ApplicationsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Save / create application' })
+  @ApiOperation({ summary: 'Save / create application with optional full JD, tailored resume, and cover letter' })
   async create(
     @CurrentUser('userId') userId: string,
     @Body()
@@ -58,10 +59,27 @@ export class ApplicationsController {
       companyName?: string;
       jobTitle?: string;
       location?: string;
+      country?: string;
       sourceUrl?: string;
+      applyUrl?: string;
+      description?: string;
+      requirements?: string;
+      tailoredResumeData?: Record<string, unknown>;
+      coverLetterText?: string;
+      atsScore?: number;
+      validationReport?: Record<string, unknown>;
+      targetCountry?: string;
+      pageBudget?: string;
     },
   ): Promise<any> {
     return this.applicationsService.create(userId, body);
+  }
+
+  @Public()
+  @Get('shared/:id')
+  @ApiOperation({ summary: 'Public read-only snapshot of a tracked application with its JD and tailored resume' })
+  async getShared(@Param('id') id: string): Promise<any> {
+    return this.applicationsService.getShared(id);
   }
 
   @Get('stats')

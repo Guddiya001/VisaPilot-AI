@@ -3,32 +3,105 @@
 import React from 'react';
 import { useResume } from '../context';
 import { ResumeData } from '../types';
+import { getResumeLocaleProfile, getPageBudgetProfile } from '../locales/resume_locales';
 import '../resume-preview.css';
+
+function cleanRenderText(input: string): string {
+  if (!input) return '';
+  let clean = String(input)
+    .replace(/[\uFFFD\u200B-\u200F\uFEFF\u00AD]/g, '')
+    .replace(/\$\$([^\n$]+?)\$\$/g, '$1')
+    .replace(/\$(?!\d)([^\$\n]{1,64}?)\$/g, (full, inner: string) => {
+      const trimmed = inner.trim();
+      if (!trimmed || /^\d+(?:[.,]\d+)?\s*[kKmMbB+]?$/.test(trimmed)) return full;
+      return trimmed;
+    })
+    .replace(/\\textbf\{([^}]*)\}/g, '$1')
+    .replace(/\\textit\{([^}]*)\}/g, '$1')
+    .replace(/\\texttt\{([^}]*)\}/g, '$1')
+    .replace(/\b(Open|Gen|Agentic|Azure|Core)Al\b/g, '$1AI')
+    .replace(/\bAl\s*\/\s*ML\b/g, 'AI/ML')
+    .replace(/\bML\s*\/\s*Al\b/g, 'ML/AI')
+    .replace(
+      /\b(Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure)\s+Al\b/g,
+      '$1 AI',
+    )
+    .replace(
+      /\bAl(?=\s+(?:Engineer|Engineering|Platform|Agents?|Systems?|Models?|Search|Workflows?|Driven|Powered|Native|Tools?|Services?|Solutions?)\b)/g,
+      'AI',
+    )
+    .replace(/\bAl-(native|powered|driven|assisted|first|based)\b/g, 'AI-$1')
+    .replace(/\(6294\)/g, '(62 to 94)')
+    .replace(/\b6294\b/g, '62 to 94')
+    .replace(
+      /(\b[Ff]rom\s+)?(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)\s*(?:->|-->|=>|==>|~>|→|➔|➜|➝|➞|➡|🡒|⟶|⟹|⇒|⇨|►|▶|❯|›)\s*(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)/g,
+      (_m, fromPrefix, p1, p2) => (fromPrefix ? `${fromPrefix.trim()} ${p1} to ${p2}` : `${p1} to ${p2}`),
+    )
+    .replace(/[“”«»„‟❝❞]/g, '"')
+    .replace(/[‘’‚‛❛❜ʻʼ´′‵]/g, "'")
+    .replace(/[—–―‒]/g, '-');
+
+  return clean.replace(/[ \t]{2,}/g, ' ').trim();
+}
 
 export function ResumePreview() {
   const { data } = useResume();
+  const locale = getResumeLocaleProfile(data.metadata?.targetCountry);
+  const budget = getPageBudgetProfile(data.metadata?.pageBudget);
+
+  const wrapperClasses = [
+    'resume-preview',
+    locale.pageSize === 'Letter' ? 'rp-country-ca' : 'rp-country-a4',
+    budget.mode === '1-page' ? 'rp-budget-1page' : 'rp-budget-2page',
+  ].join(' ');
 
   return (
-    <div className="bg-white shadow-xl mx-auto overflow-y-auto" style={{ width: '100%', maxWidth: '210mm', aspectRatio: '1 / 1.414' }}>
-      <div className="resume-preview">
+    <div
+      className="bg-white shadow-xl mx-auto overflow-y-auto"
+      style={{
+        width: '100%',
+        maxWidth: locale.pageDimensions.width,
+        aspectRatio: locale.pageSize === 'Letter' ? '8.5 / 11' : '1 / 1.414',
+      }}
+    >
+      <div
+        className={wrapperClasses}
+        data-country={locale.code}
+        data-page-size={locale.pageSize}
+        data-page-budget={budget.mode}
+      >
         <main className="rp-page" itemScope itemType="https://schema.org/Person">
           <header className="rp-header">
-            <h1 className="rp-name" itemProp="name">{data.basics.name}</h1>
-            <p className="rp-subtitle" itemProp="jobTitle">{data.basics.title}</p>
+            <h1 className="rp-name" itemProp="name">{cleanRenderText(data.basics.name)}</h1>
+            <p className="rp-subtitle" itemProp="jobTitle">{cleanRenderText(data.basics.title)}</p>
             <div className="rp-contacts">
-              {data.basics.location && <span>{data.basics.location}</span>}
-              {data.basics.phone && <span className="rp-sep">|</span>}
-              {data.basics.phone && <span>{data.basics.phone}</span>}
-              {data.basics.email && <span className="rp-sep">|</span>}
-              {data.basics.email && <span>{data.basics.email}</span>}
+              {data.basics.location && (
+                <span className="rp-contact-item">{cleanRenderText(data.basics.location)}</span>
+              )}
+              {data.basics.location && data.basics.phone && <span className="rp-sep">|</span>}
+              {data.basics.phone && (
+                <span className="rp-contact-item">{cleanRenderText(data.basics.phone)}</span>
+              )}
+              {data.basics.phone && data.basics.email && <span className="rp-sep">|</span>}
+              {data.basics.email && (
+                <span className="rp-contact-item">{cleanRenderText(data.basics.email)}</span>
+              )}
             </div>
             {(data.basics.linkedin || data.basics.github || data.basics.portfolio) && (
               <div className="rp-links">
-                {data.basics.linkedin && <span>{data.basics.linkedin.replace(/^https?:\/\//, '')}</span>}
-                {data.basics.github && <span className="rp-sep">|</span>}
-                {data.basics.github && <span>{data.basics.github.replace(/^https?:\/\//, '')}</span>}
-                {data.basics.portfolio && <span className="rp-sep">|</span>}
-                {data.basics.portfolio && <span>{data.basics.portfolio.replace(/^https?:\/\//, '')}</span>}
+                {data.basics.linkedin && (
+                  <span className="rp-link-item">{data.basics.linkedin.replace(/^https?:\/\//, '')}</span>
+                )}
+                {data.basics.linkedin && data.basics.github && <span className="rp-sep">|</span>}
+                {data.basics.github && (
+                  <span className="rp-link-item">{data.basics.github.replace(/^https?:\/\//, '')}</span>
+                )}
+                {(data.basics.linkedin || data.basics.github) && data.basics.portfolio && (
+                  <span className="rp-sep">|</span>
+                )}
+                {data.basics.portfolio && (
+                  <span className="rp-link-item">{data.basics.portfolio.replace(/^https?:\/\//, '')}</span>
+                )}
               </div>
             )}
           </header>
@@ -36,7 +109,7 @@ export function ResumePreview() {
           {data.basics.summary && (
             <section className="rp-section">
               <h2 className="rp-section-title">Professional Summary</h2>
-              <p>{data.basics.summary}</p>
+              <p className="rp-summary-text">{cleanRenderText(data.basics.summary)}</p>
             </section>
           )}
 
@@ -47,20 +120,26 @@ export function ResumePreview() {
                 <article key={exp.id} className="rp-role">
                   <header className="rp-role-head">
                     <h3 className="rp-role-heading">
-                      <span className="rp-role-title">{exp.role}</span>
+                      <span className="rp-role-title">{cleanRenderText(exp.role)}</span>
                       {exp.company && <span className="rp-dash">|</span>}
-                      <span className="rp-company">{exp.company} {exp.client ? `(${exp.client})` : ''}</span>
+                      <span className="rp-company">
+                        {cleanRenderText(exp.company)} {exp.client ? `(${cleanRenderText(exp.client)})` : ''}
+                      </span>
                     </h3>
                     <div className="rp-role-meta">
-                      {exp.location && <span>{exp.location}</span>}
+                      {exp.location && (
+                        <span className="rp-role-location">{cleanRenderText(exp.location)}</span>
+                      )}
                       {exp.location && exp.period && <span className="rp-sep">|</span>}
-                      {exp.period && <span>{exp.period}</span>}
+                      {exp.period && (
+                        <span className="rp-role-date">{cleanRenderText(exp.period)}</span>
+                      )}
                     </div>
                   </header>
                   {exp.bullets.length > 0 && (
                     <ul className="rp-bullets">
                       {exp.bullets.map((bullet, idx) => (
-                        <li key={idx}>{bullet}</li>
+                        <li key={idx}>{cleanRenderText(bullet)}</li>
                       ))}
                     </ul>
                   )}
@@ -73,7 +152,7 @@ export function ResumePreview() {
             <section className="rp-section">
               <h2 className="rp-section-title">CORE SKILLS</h2>
               {data.skillsFlat.map((skillLine, idx) => (
-                <p key={idx} className="rp-skills-flat-line">{skillLine}</p>
+                <p key={idx} className="rp-skills-flat-line">{cleanRenderText(skillLine)}</p>
               ))}
             </section>
           )}
@@ -82,15 +161,19 @@ export function ResumePreview() {
             <section className="rp-section rp-projects-section">
               <h2 className="rp-section-title">Selected Projects</h2>
               {data.projects.map((proj) => (
-                <article key={proj.id} className="rp-role">
+                <article key={proj.id} className="rp-role rp-project-card">
                   <header className="rp-role-head">
                     <h3 className="rp-role-heading">
-                      <span className="rp-role-title">{proj.name}</span>
+                      <span className="rp-role-title">{cleanRenderText(proj.name)}</span>
                     </h3>
                   </header>
                   <p>
-                    {proj.description}
-                    {proj.technologies && <span className="rp-project-tech"> Technologies: {proj.technologies}</span>}
+                    {cleanRenderText(proj.description)}
+                    {proj.technologies && (
+                      <span className="rp-project-tech">
+                        {' '}Technologies: {cleanRenderText(proj.technologies)}
+                      </span>
+                    )}
                   </p>
                 </article>
               ))}
@@ -101,15 +184,21 @@ export function ResumePreview() {
             <section className="rp-section rp-education-section">
               <h2 className="rp-section-title">EDUCATION</h2>
               {data.education.map((edu) => (
-                <article key={edu.id} className="rp-role">
+                <article key={edu.id} className="rp-role rp-edu-row">
                   <header className="rp-role-head">
                     <h3 className="rp-role-heading">
-                      <span className="rp-role-title">{edu.degree}</span> <span className="rp-dash">|</span> <span className="rp-company">{edu.school}</span>
+                      <span className="rp-role-title">{cleanRenderText(edu.degree)}</span>
+                      <span className="rp-dash">|</span>
+                      <span className="rp-company">{cleanRenderText(edu.school)}</span>
                     </h3>
                     <div className="rp-role-meta">
-                      {edu.location && <span>{edu.location}</span>}
+                      {edu.location && (
+                        <span className="rp-role-location">{cleanRenderText(edu.location)}</span>
+                      )}
                       {edu.location && edu.year && <span className="rp-sep">|</span>}
-                      {edu.year && <span>{edu.year}</span>}
+                      {edu.year && (
+                        <span className="rp-role-date">{cleanRenderText(edu.year)}</span>
+                      )}
                     </div>
                   </header>
                 </article>
@@ -122,7 +211,7 @@ export function ResumePreview() {
               <h2 className="rp-section-title">CERTIFICATIONS</h2>
               <ul className="rp-bullets">
                 {data.certificates.map((cert, idx) => (
-                  <li key={idx}>{cert}</li>
+                  <li key={idx} className="rp-cert-item">{cleanRenderText(cert)}</li>
                 ))}
               </ul>
             </section>
@@ -133,7 +222,7 @@ export function ResumePreview() {
               <h2 className="rp-section-title">ACHIEVEMENTS</h2>
               <ul className="rp-bullets">
                 {data.achievements.map((ach, idx) => (
-                  <li key={idx}>{ach}</li>
+                  <li key={idx} className="rp-ach-item">{cleanRenderText(ach)}</li>
                 ))}
               </ul>
             </section>
@@ -144,7 +233,7 @@ export function ResumePreview() {
               <h2 className="rp-section-title">Languages</h2>
               <ul className="rp-bullets">
                 {data.languages.map((lang, idx) => (
-                  <li key={idx}>{lang}</li>
+                  <li key={idx}>{cleanRenderText(lang)}</li>
                 ))}
               </ul>
             </section>
@@ -157,25 +246,27 @@ export function ResumePreview() {
 
 export function generatePrintHTML(data: ResumeData): string {
   const parts: string[] = [];
+  const locale = getResumeLocaleProfile(data.metadata?.targetCountry);
+  const budget = getPageBudgetProfile(data.metadata?.pageBudget);
 
   // Header
   parts.push('<header class="rp-header">');
   parts.push('<h1 class="rp-name" itemprop="name">' + esc(data.basics.name) + '</h1>');
   parts.push('<p class="rp-subtitle" itemprop="jobTitle">' + esc(data.basics.title) + '</p>');
   parts.push('<div class="rp-contacts">');
-  if (data.basics.location) parts.push('<span>' + esc(data.basics.location) + '</span>');
+  if (data.basics.location) parts.push('<span class="rp-contact-item">' + esc(data.basics.location) + '</span>');
   if (data.basics.location && data.basics.phone) parts.push('<span class="rp-sep">|</span>');
-  if (data.basics.phone) parts.push('<span>' + esc(data.basics.phone) + '</span>');
+  if (data.basics.phone) parts.push('<span class="rp-contact-item">' + esc(data.basics.phone) + '</span>');
   if (data.basics.phone && data.basics.email) parts.push('<span class="rp-sep">|</span>');
-  if (data.basics.email) parts.push('<span>' + esc(data.basics.email) + '</span>');
+  if (data.basics.email) parts.push('<span class="rp-contact-item">' + esc(data.basics.email) + '</span>');
   parts.push('</div>');
   if (data.basics.linkedin || data.basics.github || data.basics.portfolio) {
     parts.push('<div class="rp-links">');
-    if (data.basics.linkedin) parts.push('<span>' + esc(data.basics.linkedin.replace(/^https?:\/\//, '')) + '</span>');
+    if (data.basics.linkedin) parts.push('<span class="rp-link-item">' + esc(data.basics.linkedin.replace(/^https?:\/\//, '')) + '</span>');
     if (data.basics.linkedin && data.basics.github) parts.push('<span class="rp-sep">|</span>');
-    if (data.basics.github) parts.push('<span>' + esc(data.basics.github.replace(/^https?:\/\//, '')) + '</span>');
+    if (data.basics.github) parts.push('<span class="rp-link-item">' + esc(data.basics.github.replace(/^https?:\/\//, '')) + '</span>');
     if ((data.basics.linkedin || data.basics.github) && data.basics.portfolio) parts.push('<span class="rp-sep">|</span>');
-    if (data.basics.portfolio) parts.push('<span>' + esc(data.basics.portfolio.replace(/^https?:\/\//, '')) + '</span>');
+    if (data.basics.portfolio) parts.push('<span class="rp-link-item">' + esc(data.basics.portfolio.replace(/^https?:\/\//, '')) + '</span>');
     parts.push('</div>');
   }
   parts.push('</header>');
@@ -184,7 +275,7 @@ export function generatePrintHTML(data: ResumeData): string {
   if (data.basics.summary) {
     parts.push('<section class="rp-section">');
     parts.push('<h2 class="rp-section-title">Professional Summary</h2>');
-    parts.push('<p>' + esc(data.basics.summary) + '</p>');
+    parts.push('<p class="rp-summary-text">' + esc(data.basics.summary) + '</p>');
     parts.push('</section>');
   }
 
@@ -201,9 +292,9 @@ export function generatePrintHTML(data: ResumeData): string {
       parts.push('<span class="rp-company">' + esc(exp.company) + (exp.client ? ' (' + esc(exp.client) + ')' : '') + '</span>');
       parts.push('</h3>');
       parts.push('<div class="rp-role-meta">');
-      if (exp.location) parts.push('<span>' + esc(exp.location) + '</span>');
+      if (exp.location) parts.push('<span class="rp-role-location">' + esc(exp.location) + '</span>');
       if (exp.location && exp.period) parts.push('<span class="rp-sep">|</span>');
-      if (exp.period) parts.push('<span>' + esc(exp.period) + '</span>');
+      if (exp.period) parts.push('<span class="rp-role-date">' + esc(exp.period) + '</span>');
       parts.push('</div>');
       parts.push('</header>');
       if (exp.bullets.length > 0) {
@@ -233,7 +324,7 @@ export function generatePrintHTML(data: ResumeData): string {
     parts.push('<section class="rp-section rp-projects-section">');
     parts.push('<h2 class="rp-section-title">Selected Projects</h2>');
     for (const proj of data.projects) {
-      parts.push('<article class="rp-role">');
+      parts.push('<article class="rp-role rp-project-card">');
       parts.push('<header class="rp-role-head"><h3 class="rp-role-heading"><span class="rp-role-title">' + esc(proj.name) + '</span></h3></header>');
       parts.push('<p>' + esc(proj.description));
       if (proj.technologies) parts.push(' <span class="rp-project-tech">Technologies: ' + esc(proj.technologies) + '</span>');
@@ -247,12 +338,12 @@ export function generatePrintHTML(data: ResumeData): string {
     parts.push('<section class="rp-section rp-education-section">');
     parts.push('<h2 class="rp-section-title">EDUCATION</h2>');
     for (const edu of data.education) {
-      parts.push('<article class="rp-role"><header class="rp-role-head">');
+      parts.push('<article class="rp-role rp-edu-row"><header class="rp-role-head">');
       parts.push('<h3 class="rp-role-heading"><span class="rp-role-title">' + esc(edu.degree) + '</span> <span class="rp-dash">|</span> <span class="rp-company">' + esc(edu.school) + '</span></h3>');
       parts.push('<div class="rp-role-meta">');
-      if (edu.location) parts.push('<span>' + esc(edu.location) + '</span>');
+      if (edu.location) parts.push('<span class="rp-role-location">' + esc(edu.location) + '</span>');
       if (edu.location && edu.year) parts.push('<span class="rp-sep">|</span>');
-      if (edu.year) parts.push('<span>' + esc(edu.year) + '</span>');
+      if (edu.year) parts.push('<span class="rp-role-date">' + esc(edu.year) + '</span>');
       parts.push('</div></header></article>');
     }
     parts.push('</section>');
@@ -264,7 +355,7 @@ export function generatePrintHTML(data: ResumeData): string {
     parts.push('<h2 class="rp-section-title">CERTIFICATIONS</h2>');
     parts.push('<ul class="rp-bullets">');
     for (const cert of data.certificates) {
-      parts.push('<li>' + esc(cert) + '</li>');
+      parts.push('<li class="rp-cert-item">' + esc(cert) + '</li>');
     }
     parts.push('</ul></section>');
   }
@@ -275,7 +366,7 @@ export function generatePrintHTML(data: ResumeData): string {
     parts.push('<h2 class="rp-section-title">ACHIEVEMENTS</h2>');
     parts.push('<ul class="rp-bullets">');
     for (const ach of data.achievements) {
-      parts.push('<li>' + esc(ach) + '</li>');
+      parts.push('<li class="rp-ach-item">' + esc(ach) + '</li>');
     }
     parts.push('</ul></section>');
   }
@@ -291,24 +382,19 @@ export function generatePrintHTML(data: ResumeData): string {
     parts.push('</ul></section>');
   }
 
-  return '<div class="resume-print-window"><main class="rp-page" itemscope itemtype="https://schema.org/Person">'
+  const cls = [
+    'resume-print-window',
+    locale.pageSize === 'Letter' ? 'rp-country-ca' : 'rp-country-a4',
+    budget.mode === '1-page' ? 'rp-budget-1page' : 'rp-budget-2page',
+  ].join(' ');
+
+  return `<div class="${cls}" data-country="${locale.code}" data-page-size="${locale.pageSize}" data-page-budget="${budget.mode}"><main class="rp-page" itemscope itemtype="https://schema.org/Person">`
     + parts.join('\n')
     + '</main></div>';
 }
 
 function esc(str: string): string {
-  const clean = str
-    .replace(/\(6294\)/g, '(62 to 94)')
-    .replace(/\b6294\b/g, '62 to 94')
-    .replace(
-      /(\b[Ff]rom\s+)?(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)\s*(?:->|-->|=>|==>|~>|→|➔|➜|➝|➞|➡|🡒|⟶|⟹|⇒|⇨|►|▶|❯|›)\s*(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)/g,
-      (_m, fromPrefix, p1, p2) => (fromPrefix ? `${fromPrefix.trim()} ${p1} to ${p2}` : `${p1} to ${p2}`)
-    )
-    .replace(/[“”«»„‟❝❞]/g, '"')
-    .replace(/[‘’‚‛❛❜ʻʼ´′‵]/g, "'")
-    .replace(/[—–―‒]/g, '-');
-
-  return clean
+  return cleanRenderText(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

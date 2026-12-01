@@ -6,6 +6,8 @@ import {
   VisaDetectionAgent,
   ResumeMatchAgent,
   ResumeImprovementAgent,
+  ResumeCriticAgent,
+  ResumeRemediationAgent,
   CoverLetterAgent,
   InterviewAgent,
   LearningAgent,
@@ -43,6 +45,16 @@ const resumeMatchAgentProvider = {
 const resumeImprovementAgentProvider = {
   provide: 'ResumeImprovementAgent',
   useValue: new ResumeImprovementAgent(),
+};
+
+const resumeCriticAgentProvider = {
+  provide: 'ResumeCriticAgent',
+  useValue: new ResumeCriticAgent(),
+};
+
+const resumeRemediationAgentProvider = {
+  provide: 'ResumeRemediationAgent',
+  useValue: new ResumeRemediationAgent(),
 };
 
 const coverLetterAgentProvider = {
@@ -84,6 +96,8 @@ const embeddingServiceProvider = {
     visaDetectionAgentProvider,
     resumeMatchAgentProvider,
     resumeImprovementAgentProvider,
+    resumeCriticAgentProvider,
+    resumeRemediationAgentProvider,
     coverLetterAgentProvider,
     interviewAgentProvider,
     learningAgentProvider,
@@ -98,6 +112,8 @@ const embeddingServiceProvider = {
     visaDetectionAgentProvider,
     resumeMatchAgentProvider,
     resumeImprovementAgentProvider,
+    resumeCriticAgentProvider,
+    resumeRemediationAgentProvider,
     coverLetterAgentProvider,
     interviewAgentProvider,
     learningAgentProvider,

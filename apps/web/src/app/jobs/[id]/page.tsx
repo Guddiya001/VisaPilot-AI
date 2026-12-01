@@ -3,8 +3,9 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { ArrowLeft, Clock, Globe, Bookmark, Sparkles, FileText, Zap } from 'lucide-react';
+import { ArrowLeft, Clock, Globe, Bookmark, Sparkles, FileText, Zap, Share2, Check } from 'lucide-react';
 import { jobsApi } from '@/lib/api';
+import { trackJdApplicationWithShareLink } from '@/lib/sharedApplication';
 import { PrepareAutoApplyModal } from '@/components/PrepareAutoApplyModal';
 
 interface Job {
@@ -59,6 +60,31 @@ export default function JobDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showAutoApply, setShowAutoApply] = useState(false);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  const handleTrackWithShare = async (status: 'SAVED' | 'APPLIED' = 'APPLIED') => {
+    if (!job) return;
+    const tracked = await trackJdApplicationWithShareLink({
+      jobId: job.id,
+      jobTitle: job.title,
+      companyName: job.company.name,
+      location: job.location,
+      country: job.country,
+      description: job.description,
+      requirements: job.requirements,
+      sourceUrl: job.sourceUrl,
+      applyUrl: job.sourceUrl,
+      status,
+      notes: `Tracked from Job Detail page (${job.title} @ ${job.company.name}).`,
+    });
+    setShareUrl(tracked.shareUrl);
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      await navigator.clipboard.writeText(tracked.shareUrl).catch(() => undefined);
+      setCopiedShare(true);
+      setTimeout(() => setCopiedShare(false), 2500);
+    }
+  };
 
   useEffect(() => {
     if (!jobId) {
@@ -173,11 +199,20 @@ export default function JobDetailPage() {
                     href={job.sourceUrl}
                     target="_blank"
                     rel="noreferrer"
+                    onClick={() => { void handleTrackWithShare('APPLIED'); }}
                     className="inline-flex items-center gap-2 rounded-full bg-slate-900 px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-slate-800 transition-all"
                   >
                     <Globe className="w-4 h-4" />
                     Visit Job Posting
                   </a>
+                  <button
+                    type="button"
+                    onClick={() => { void handleTrackWithShare('SAVED'); }}
+                    className="inline-flex items-center gap-2 rounded-full border border-indigo-200 bg-indigo-50 px-5 py-2.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100 transition-all"
+                  >
+                    {copiedShare ? <Check className="w-4 h-4 text-emerald-600" /> : <Share2 className="w-4 h-4" />}
+                    {copiedShare ? 'Share Link Copied!' : 'Track JD & Share Link'}
+                  </button>
                   <Link
                     href={`/resume-builder?jobId=${job.id}&autoGenerate=true`}
                     className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-primary-600 to-indigo-600 px-5 py-2.5 text-sm font-medium text-white shadow-md hover:from-primary-700 hover:to-indigo-700 transition-all transform hover:-translate-y-0.5"
@@ -238,9 +273,18 @@ export default function JobDetailPage() {
               location: job.location,
               country: job.country,
               description: job.description,
+              requirements: job.requirements,
               applyUrl: job.sourceUrl,
             }}
           />
+          {shareUrl && (
+            <div className="mt-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+              <span>Application &amp; JD tracked! Share link copied to clipboard.</span>
+              <Link href={shareUrl} className="font-semibold underline text-emerald-700">
+                Open Shared Application Page →
+              </Link>
+            </div>
+          )}
         </div>
       )}
     </div>

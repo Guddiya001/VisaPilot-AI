@@ -27,6 +27,7 @@
     "@visapilot/crawler": "workspace:*",
     "@visapilot/database": "workspace:*",
     "@visapilot/notifier": "workspace:*",
+    "@visapilot/resume": "workspace:^",
     "@visapilot/shared": "workspace:*",
     "bcryptjs": "^2.4.0",
     "bullmq": "^5.12.0",

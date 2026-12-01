@@ -23,6 +23,9 @@ COPY packages/crawler ./packages/crawler
 COPY packages/resume ./packages/resume
 COPY packages/notifier ./packages/notifier
 
+# Copy fonts for offline headless PDF rendering
+COPY apps/web/public/fonts ./public/fonts
+
 # Copy API app
 COPY apps/api ./apps/api
 
@@ -46,8 +49,13 @@ FROM node:22-alpine AS runner
 
 WORKDIR /app
 
+# Install Chromium & Liberation fonts for crisp server-side PDF export (falls back cleanly if disabled)
+RUN apk add --no-cache chromium ttf-liberation fontconfig
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+
 COPY --from=builder /deploy ./
 COPY --from=builder /app/packages/database/prisma ./prisma
+COPY --from=builder /app/public/fonts ./public/fonts
 
 EXPOSE 4000
 

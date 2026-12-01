@@ -114,10 +114,12 @@ export class AiController {
       strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
       resumeContent?: string;
       candidateProfile?: Record<string, unknown>;
+      targetCountry?: string;
+      pageBudget?: '1-page' | '2-page';
     },
     @CurrentUser('userId') userId?: string,
   ) {
-    return this.aiService.generateFullResume(body);
+    return this.aiService.generateFullResume({ ...body, userId });
   }
 
   @Post('ats-report')
@@ -150,13 +152,75 @@ export class AiController {
       jobDescription: string;
       jobTitle?: string;
       companyName?: string;
-      strategy?: 'A' | 'B' | 'C' | 'D' | 'auto';
+      strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
       resumeContent?: string;
       maxIterations?: number;
       targetScore?: number;
+      targetCountry?: string;
+      pageBudget?: '1-page' | '2-page';
     },
     @CurrentUser('userId') userId?: string,
   ) {
-    return this.aiService.generateApplicationPackage(body);
+    return this.aiService.generateApplicationPackage({ ...body, userId });
+  }
+
+  @Post('validate-resume')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Run deterministic pre-render validator, metric reconciler, and country localizer' })
+  async validateResume(
+    @Body()
+    body: {
+      resumeData: Record<string, unknown>;
+      candidateProfile?: Record<string, unknown>;
+      targetCountry?: string;
+      pageBudget?: '1-page' | '2-page';
+      jobDescription?: string;
+      skipLLM?: boolean;
+    },
+    @CurrentUser('userId') userId?: string,
+  ) {
+    return this.aiService.validateResume({ ...body, userId });
+  }
+
+  @Post('critique-resume')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Review resume as Recruiter, HR, and Engineering Critic to uncover concrete issues' })
+  async critiqueResume(
+    @Body()
+    body: {
+      resumeContent?: string;
+      resumeData?: Record<string, unknown>;
+      jobDescription?: string;
+      jobTitle?: string;
+      companyName?: string;
+      candidateProfile?: Record<string, unknown>;
+      targetCountry?: string;
+      skipLLM?: boolean;
+    },
+    @CurrentUser('userId') userId?: string,
+  ) {
+    return this.aiService.critiqueResume({ ...body, userId });
+  }
+
+  @Post('critique-and-fix-resume')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Run multi-persona Critique followed by targeted Remediation Agent to resolve issues' })
+  async critiqueAndFixResume(
+    @Body()
+    body: {
+      resumeContent?: string;
+      resumeData?: Record<string, unknown>;
+      jobDescription?: string;
+      jobTitle?: string;
+      companyName?: string;
+      candidateProfile?: Record<string, unknown>;
+      critiqueReport?: any;
+      targetCountry?: string;
+      pageBudget?: '1-page' | '2-page';
+      skipLLM?: boolean;
+    },
+    @CurrentUser('userId') userId?: string,
+  ) {
+    return this.aiService.critiqueAndFixResume({ ...body, userId });
   }
 }

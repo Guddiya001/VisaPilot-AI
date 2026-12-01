@@ -14,6 +14,7 @@ import { openPrintWindow, openCoverLetterPrintWindow } from './components/Printa
 import { FileText, Eye, PenLine, FileSignature, Sparkles, Briefcase, CheckCircle2, Loader2, Wand2 } from 'lucide-react';
 import { jobsApi, aiApi } from '@/lib/api';
 import type { ResumeData } from './types';
+import { getResumeLocaleProfile } from './locales/resume_locales';
 
 type PreviewMode = 'resume' | 'cover-letter';
 type MobileTab = 'edit' | 'preview';
@@ -35,6 +36,7 @@ function ResumeBuilderInner() {
   const [jobInfo, setJobInfo] = useState<{ id: string; title: string; company: string; description: string; requirements: string } | null>(null);
   const [tailoring, setTailoring] = useState(false);
   const [tailoredStatus, setTailoredStatus] = useState<string | null>(null);
+  const [trackedShareUrl, setTrackedShareUrl] = useState<string | null>(null);
 
   const jobTitle = searchParams ? searchParams.get('jobTitle') : null;
   const jobCompany = searchParams ? searchParams.get('jobCompany') : null;
@@ -149,7 +151,7 @@ function ResumeBuilderInner() {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const handleApplyGeneratedResume = (result: any, options: { withCoverLetter: boolean } = { withCoverLetter: false }) => {
+  const handleApplyGeneratedResume = (result: any, options: { withCoverLetter: boolean; shareUrl?: string } = { withCoverLetter: false }) => {
     dispatch({
       type: 'GENERATE_FULL_RESUME',
       payload: {
@@ -178,9 +180,13 @@ function ResumeBuilderInner() {
       }));
     }
 
+    if (options.shareUrl) {
+      setTrackedShareUrl(options.shareUrl);
+    }
+
     setGenerateModalOpen(false);
     const coverNote = options.withCoverLetter ? ' + Cover Letter' : '';
-    setTailoredStatus(`✨ Resume generated with ${result.atsScore}% ATS score (Strategy ${result.strategy})${coverNote}`);
+    setTailoredStatus(`✨ Resume generated with ${result.atsScore}% ATS score (Strategy ${result.strategy})${coverNote} · Tracked with JD`);
   };
 
   const handleExportPDF = () => {
@@ -252,13 +258,37 @@ function ResumeBuilderInner() {
         )}
 
         {tailoredStatus && (
-          <div className="mb-3 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-sm flex items-center gap-2 shadow-sm animate-fade-in">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
-            <span className="font-medium">{tailoredStatus}</span>
+          <div className="mb-3 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-sm flex flex-wrap items-center justify-between gap-2 shadow-sm animate-fade-in">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+              <span className="font-medium">{tailoredStatus}</span>
+            </div>
+            {trackedShareUrl && (
+              <div className="flex items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard?.writeText(trackedShareUrl)}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 font-semibold hover:bg-emerald-100"
+                >
+                  Copy Share Link
+                </button>
+                <a
+                  href={trackedShareUrl}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700"
+                >
+                  Open Shared View
+                </a>
+              </div>
+            )}
           </div>
         )}
 
-        <Toolbar onExportPDF={handleExportPDF} onAnalyze={() => setAnalysisOpen(true)} jobInfo={jobInfo} />
+        <Toolbar
+          onExportPDF={handleExportPDF}
+          onAnalyze={() => setAnalysisOpen(true)}
+          previewMode={previewMode}
+          jobInfo={jobInfo}
+        />
       </div>
 
       {/* ─── Mobile Tab Switcher ─── */}
@@ -354,22 +384,28 @@ function ResumeBuilderInner() {
           </div>
 
           {/* Preview Container */}
-          <div className="flex-1 overflow-y-auto bg-gray-100 rounded-xl p-4 border border-gray-200">
-            <div
-              className="bg-white rounded-lg shadow-lg mx-auto"
-              style={{
-                maxWidth: '794px',
-                minHeight: '1123px',
-                aspectRatio: '1 / 1.414',
-              }}
-            >
-              {previewMode === 'resume' ? (
-                <ResumePreview />
-              ) : (
-                <CoverLetterPreview />
-              )}
-            </div>
-          </div>
+          {(() => {
+            const activeLocale = getResumeLocaleProfile(data.metadata?.targetCountry);
+            const isLetter = activeLocale.pageSize === 'Letter';
+            return (
+              <div className="flex-1 overflow-y-auto bg-gray-100 rounded-xl p-4 border border-gray-200">
+                <div
+                  className="bg-white rounded-lg shadow-lg mx-auto"
+                  style={{
+                    maxWidth: isLetter ? '816px' : '794px',
+                    minHeight: isLetter ? '1056px' : '1123px',
+                    aspectRatio: isLetter ? '8.5 / 11' : '1 / 1.414',
+                  }}
+                >
+                  {previewMode === 'resume' ? (
+                    <ResumePreview />
+                  ) : (
+                    <CoverLetterPreview />
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -384,6 +420,8 @@ function ResumeBuilderInner() {
         initialJobDescription={jobInfo ? (jobInfo.description || jobInfo.requirements ? `${jobInfo.title} at ${jobInfo.company}\n\nDescription:\n${jobInfo.description}\n\nRequirements:\n${jobInfo.requirements}` : '') : ''}
         initialJobTitle={jobInfo?.title || ''}
         initialCompanyName={jobInfo?.company || ''}
+        initialJobId={jobInfo?.id || jobId || ''}
+        initialApplyUrl={jobUrl || ''}
       />
     </div>
   );

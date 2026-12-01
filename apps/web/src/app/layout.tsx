@@ -1,5 +1,9 @@
 import type { Metadata } from 'next';
-// System font fallback for offline / sandboxed builds
+// Bundled local Inter weights for offline, Docker, and exact PDF/ATS metrics
+import '@fontsource/inter/400.css';
+import '@fontsource/inter/500.css';
+import '@fontsource/inter/600.css';
+import '@fontsource/inter/700.css';
 import './globals.css';
 import { Sidebar } from '@/components/Sidebar';
 import { Header } from '@/components/Header';

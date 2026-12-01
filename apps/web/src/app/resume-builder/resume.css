@@ -1,0 +1,385 @@
+/* ================================
+   Resume Builder — Hardened ATS & Print Styles
+   Fixes font ligature I/l confusion, tabular figures,
+   non-wrapping date headers, header link wrapping,
+   page break integrity, A4 vs Letter geometry, and 1/2-page budgets.
+   ================================ */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/inter-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/inter-500.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/inter-600.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/inter-700.woff2") format("woff2");
+}
+
+.resume-preview {
+  --rp-ink: #1e293b;
+  --rp-strong: #0f172a;
+  --rp-muted: #475569;
+  --rp-company: #1e3a8a;
+  --rp-link: #0a66c2;
+  --rp-line: #cbd5e1;
+  --rp-soft-line: #e2e8f0;
+  --rp-font: "Inter", "Plus Jakarta Sans", "Liberation Sans", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --rp-font-size: 10px;
+  --rp-line-height: 1.38;
+  --rp-page-pad-y: 22px;
+  --rp-page-pad-x: 20px;
+  --rp-section-gap: 8px;
+  --rp-role-gap: 6px;
+  --rp-bullet-gap: 3px;
+  --rp-max: 210mm;
+
+  font-family: var(--rp-font);
+  font-size: var(--rp-font-size);
+  line-height: var(--rp-line-height);
+  color: var(--rp-ink);
+  background: #ffffff;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "clig" 0, "tnum" 1;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: geometricPrecision;
+}
+
+.resume-preview.rp-country-ca {
+  --rp-max: 8.5in;
+}
+
+.resume-preview.rp-country-a4 {
+  --rp-max: 210mm;
+}
+
+.resume-preview.rp-budget-1page {
+  --rp-font-size: 9.2px;
+  --rp-line-height: 1.25;
+  --rp-page-pad-y: 14px;
+  --rp-page-pad-x: 16px;
+  --rp-section-gap: 5px;
+  --rp-role-gap: 4px;
+  --rp-bullet-gap: 2px;
+}
+
+.resume-preview.rp-budget-2page {
+  --rp-font-size: 10.2px;
+  --rp-line-height: 1.4;
+  --rp-page-pad-y: 22px;
+  --rp-page-pad-x: 22px;
+  --rp-section-gap: 8px;
+  --rp-role-gap: 6px;
+  --rp-bullet-gap: 4px;
+}
+
+.resume-preview * {
+  box-sizing: border-box;
+  font-variant-ligatures: none;
+}
+
+.resume-preview .rp-page {
+  max-width: var(--rp-max);
+  margin: 0 auto;
+  padding: var(--rp-page-pad-y) var(--rp-page-pad-x);
+}
+
+/* ---------- Header ---------- */
+.resume-preview .rp-header {
+  text-align: center;
+  border-bottom: 1px solid var(--rp-soft-line);
+  padding-bottom: 7px;
+  margin-bottom: var(--rp-section-gap);
+}
+
+.resume-preview .rp-name,
+.resume-preview h1 {
+  margin: 0 0 2px;
+  font-size: 1.85em;
+  line-height: 1.18;
+  color: var(--rp-strong);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.resume-preview .rp-subtitle {
+  margin: 0 0 4px;
+  font-size: 1.05em;
+  font-weight: 600;
+  color: var(--rp-muted);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.resume-preview .rp-contacts,
+.resume-preview .rp-links {
+  display: flex;
+  flex-wrap: wrap;
+  flex-wrap: balance;
+  justify-content: center;
+  align-items: center;
+  gap: 3px 7px;
+  margin: 2px 0;
+  color: var(--rp-muted);
+  font-size: 0.9em;
+  text-align: center;
+}
+
+.resume-preview .rp-contact-item,
+.resume-preview .rp-link-item {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+}
+
+.resume-preview .rp-sep {
+  color: #94a3b8;
+  margin: 0 1px;
+  user-select: none;
+}
+
+.resume-preview .rp-open-to {
+  margin: 3px 0 0;
+  color: var(--rp-muted);
+  font-size: 0.88em;
+  font-weight: 500;
+  text-align: center;
+}
+
+.resume-preview a {
+  color: var(--rp-link);
+  text-decoration: none;
+}
+
+/* ---------- Sections & Headings ---------- */
+.resume-preview .rp-section {
+  padding: 2px 0;
+  margin-bottom: var(--rp-section-gap);
+}
+
+.resume-preview .rp-section-title,
+.resume-preview h2 {
+  margin: 0 0 4px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--rp-line);
+  font-size: 1.05em;
+  letter-spacing: 0.35px;
+  text-transform: uppercase;
+  color: var(--rp-strong);
+  font-weight: 700;
+  text-wrap: balance;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.resume-preview h3 {
+  margin: 0;
+  font-size: 1em;
+  color: var(--rp-strong);
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.resume-preview p {
+  margin: 0;
+  line-height: var(--rp-line-height);
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+/* ---------- Experience / Projects / Education Rows ---------- */
+.resume-preview .rp-role,
+.resume-preview .rp-project-card,
+.resume-preview .rp-edu-row {
+  padding: 2px 0;
+  margin-bottom: var(--rp-role-gap);
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.resume-preview .rp-role-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 3px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.resume-preview .rp-role-heading {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+.resume-preview .rp-role-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  text-align: right;
+  color: var(--rp-muted);
+  font-size: 0.92em;
+}
+
+.resume-preview .rp-role-location {
+  white-space: nowrap;
+}
+
+.resume-preview .rp-role-date {
+  white-space: nowrap;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--rp-ink);
+}
+
+.resume-preview .rp-role-title {
+  font-weight: 700;
+  color: var(--rp-strong);
+}
+
+.resume-preview .rp-company {
+  font-weight: 600;
+  color: var(--rp-company);
+}
+
+.resume-preview .rp-dash {
+  margin: 0 4px;
+  color: #94a3b8;
+}
+
+/* ---------- Bullets ---------- */
+.resume-preview .rp-bullets {
+  margin: 2px 0 0 0;
+  padding-left: 14px;
+  list-style-type: disc;
+}
+
+.resume-preview .rp-bullets li {
+  margin-bottom: var(--rp-bullet-gap);
+  line-height: var(--rp-line-height);
+  break-inside: avoid;
+  page-break-inside: avoid;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+/* ---------- Skills ---------- */
+.resume-preview .rp-skills-flat-line {
+  margin: 0 0 var(--rp-bullet-gap) 0;
+  color: var(--rp-ink);
+  font-size: 0.96em;
+  line-height: var(--rp-line-height);
+}
+
+/* ---------- Projects ---------- */
+.resume-preview .rp-project-tech {
+  font-size: 0.88em;
+  color: var(--rp-muted);
+  font-style: italic;
+}
+
+.resume-preview .rp-cert-item,
+.resume-preview .rp-ach-item {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+/* ---------- Cover Letter Content ---------- */
+.resume-preview .rp-cover-letter-content {
+  margin-bottom: 1.5rem;
+}
+
+.resume-preview .rp-cover-letter-content p {
+  margin-bottom: 1rem;
+  line-height: 1.55;
+}
+
+@media (max-width: 520px) {
+  .resume-preview .rp-role-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .resume-preview .rp-role-meta {
+    justify-content: flex-start;
+    text-align: left;
+  }
+}
+
+/* ---------- Print Media ---------- */
+@page {
+  size: A4;
+  margin: 11mm 13mm;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    font-family: "Inter", "Plus Jakarta Sans", "Liberation Sans", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+    font-variant-ligatures: none !important;
+    font-feature-settings: "liga" 0, "calt" 0, "clig" 0, "tnum" 1 !important;
+  }
+
+  .resume-preview .rp-page {
+    padding: 0;
+    max-width: 100%;
+  }
+
+  .resume-preview .rp-section-title,
+  .resume-preview h2,
+  .resume-preview h3,
+  .resume-preview .rp-role-head {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .resume-preview .rp-role,
+  .resume-preview .rp-project-card,
+  .resume-preview .rp-edu-row,
+  .resume-preview .rp-cert-item,
+  .resume-preview .rp-ach-item,
+  .resume-preview .rp-bullets li {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #visapilot-autopilot-pill,
+  .visapilot-shadow-badge-host {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}
+
+#visapilot-autopilot-pill,
+.visapilot-shadow-badge-host {
+  display: none !important;
+}

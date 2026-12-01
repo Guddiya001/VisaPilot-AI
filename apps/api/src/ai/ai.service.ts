@@ -1,10 +1,20 @@
-import { Injectable, Logger, Inject } from '@nestjs/common';
+import { Injectable, Logger, Inject, Optional } from '@nestjs/common';
 import { config } from '@visapilot/config';
-import { extractAndParseJson, sanitizeHumanResumeText, sanitizeResumeBullets } from '@visapilot/ai';
+import {
+  extractAndParseJson,
+  sanitizeHumanResumeText,
+  sanitizeResumeBullets,
+  ResumeCriticAgent,
+  ResumeRemediationAgent,
+  validateAndReconcileResume,
+  classifySkillCategory,
+  isSkillTokenEvidenced,
+} from '@visapilot/ai';
 import type { AIService as AIServiceType } from '@visapilot/ai';
 import type { ResumeMatchAgent, ResumeImprovementAgent, CoverLetterAgent, VisaDetectionAgent, InterviewAgent, CoordinatorAgent, ATSOptimizerAgent } from '@visapilot/ai';
-import type { ATSMatchScore, ATSOptimizationResult, JDAnalysis, SkillMatchReport } from '@visapilot/shared';
+import type { ATSMatchScore, ATSOptimizationResult, JDAnalysis, SkillMatchReport, ResumePageBudget } from '@visapilot/shared';
 import { MAX_ATS_ITERATIONS, TARGET_ATS_SCORE } from '@visapilot/shared';
+import { UsersService } from '../users/users.service';
 
 @Injectable()
 export class AiService {
@@ -21,7 +31,30 @@ export class AiService {
     @Inject('CoverLetterAgent') private readonly coverLetterAgent: CoverLetterAgent,
     @Inject('InterviewAgent') private readonly interviewAgent: InterviewAgent,
     @Inject('ATSOptimizerAgent') private readonly atsOptimizerAgent: ATSOptimizerAgent,
+    @Optional() @Inject('ResumeCriticAgent') private readonly resumeCriticAgent?: ResumeCriticAgent,
+    @Optional() @Inject('ResumeRemediationAgent') private readonly resumeRemediationAgent?: ResumeRemediationAgent,
+    @Optional() private readonly usersService?: UsersService,
   ) {}
+
+  private async resolveCandidateProfile(
+    userId?: string,
+    explicitProfile?: Record<string, unknown>,
+    strategy?: string,
+  ): Promise<Record<string, unknown>> {
+    if (explicitProfile && Object.keys(explicitProfile).length > 1) {
+      return explicitProfile;
+    }
+    const dbProfile = userId && this.usersService
+      ? await this.usersService.getCandidateMasterProfileForUser(userId).catch(() => null)
+      : null;
+    if (dbProfile) {
+      return {
+        ...this.getCandidateMasterProfile(strategy),
+        ...dbProfile,
+      };
+    }
+    return this.getCandidateMasterProfile(strategy) as Record<string, unknown>;
+  }
 
   async chat(userId: string, message: string, context?: Record<string, unknown>) {
     this.logger.log(`AI Chat: user=${userId}, message=${message.slice(0, 50)}...`);
@@ -679,6 +712,9 @@ Candidate`;
     resumeContent?: string;
     candidateProfile?: Record<string, unknown>;
     includeCoverLetter?: boolean;
+    targetCountry?: string;
+    pageBudget?: ResumePageBudget;
+    userId?: string;
   }) {
     this.logger.log(`[GenerateResume] Starting 10-phase pipeline for: ${params.jobTitle || 'N/A'}`);
 
@@ -694,10 +730,13 @@ Candidate`;
     const isLocalNonTest = isLocalRuntime && process.env.NODE_ENV !== 'test';
     const cacheEnabled = process.env.NODE_ENV !== 'test';
     const cacheKey = JSON.stringify({
+      u: params.userId || '',
       jd: params.jobDescription.trim().slice(0, 2000),
       t: params.jobTitle || '',
       c: params.companyName || '',
       s: params.strategy || 'auto',
+      tc: params.targetCountry || '',
+      pb: params.pageBudget || '2-page',
       r: (params.resumeContent || '').slice(0, 600),
     });
 
@@ -710,9 +749,10 @@ Candidate`;
     }
 
     const jd = params.jobDescription;
+    const baseProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
     const candidateProfile = params.resumeContent
-      ? this.buildCandidateProfileFromText(params.resumeContent, params.candidateProfile)
-      : (params.candidateProfile || this.getCandidateMasterProfile());
+      ? this.buildCandidateProfileFromText(params.resumeContent, baseProfile)
+      : baseProfile;
 
     try {
       // ─── PHASE 1-2: JD Analysis (deterministic fastpath in local production runtime) ───
@@ -726,7 +766,7 @@ Candidate`;
       // Re-derive candidate profile tailored to the selected strategy if not custom resume content
       const tailoredProfile = params.resumeContent
         ? candidateProfile
-        : (params.candidateProfile || this.getCandidateMasterProfile(strategy));
+        : await this.resolveCandidateProfile(params.userId, params.candidateProfile, strategy);
 
       // ─── PHASE 4-5: Full Resume Generation (single fast local pass) ───
       let resumeData: any = await this.phaseGenerateResume(jdAnalysis, strategy, tailoredProfile, jd);
@@ -742,12 +782,36 @@ Candidate`;
         ];
 
         if (isLocalNonTest) {
-          // Fast deterministic skill-coverage enrichment without a second 30-60s local Ollama call
-          const currentSkillsText = ((resumeData.skillsFlat as string[]) || []).join(' ').toLowerCase();
-          const missingReq = requiredSkills.filter((s) => !currentSkillsText.includes(String(s).toLowerCase())).slice(0, 6);
-          if (missingReq.length > 0 && Array.isArray(resumeData.skillsFlat) && resumeData.skillsFlat.length > 0) {
-            resumeData.skillsFlat[0] = `${resumeData.skillsFlat[0]}, ${missingReq.join(', ')}`;
+          // Fast deterministic skill-coverage enrichment: ONLY add skills evidenced in bullets/projects into matching categories
+          const evidenceCorpus = [
+            ...((resumeData.experience as Array<Record<string, unknown>>)?.flatMap(
+              (e) => (e.bullets as string[]) || [],
+            ) || []),
+            ...((resumeData.projects as Array<Record<string, unknown>>)?.map(
+              (p) => `${p.description || ''} ${p.technologies || ''}`,
+            ) || []),
+          ].join(' ');
+          const flat = Array.isArray(resumeData.skillsFlat) ? [...(resumeData.skillsFlat as string[])] : [];
+          const currentSkillsText = flat.join(' ').toLowerCase();
+          const missingEvidenced = requiredSkills
+            .filter(
+              (s) =>
+                !currentSkillsText.includes(String(s).toLowerCase()) &&
+                isSkillTokenEvidenced(String(s), evidenceCorpus),
+            )
+            .slice(0, 6);
+          for (const skill of missingEvidenced) {
+            const cat = classifySkillCategory(String(skill));
+            const catIdx = flat.findIndex((line) =>
+              line.toLowerCase().startsWith(cat.toLowerCase().split('&')[0].trim()),
+            );
+            if (catIdx !== -1) {
+              flat[catIdx] = `${flat[catIdx]}, ${skill}`;
+            } else {
+              flat.push(`${cat}: ${skill}`);
+            }
           }
+          resumeData.skillsFlat = flat;
         } else {
           const { optimizationResult, optimizedResume } = await this.atsOptimizerAgent.runOptimizationLoop(
             resumeData,
@@ -767,6 +831,28 @@ Candidate`;
 
       // ─── DETERMINISTIC ROLE PURITY SANITIZATION ───
       resumeData = this.sanitizeResumeForTargetRole(resumeData, jdAnalysis, strategy);
+
+      // ─── PRE-RENDER VALIDATION, METRIC RECONCILIATION & COUNTRY LOCALIZATION GATE ───
+      const validation = await validateAndReconcileResume({
+        resumeData,
+        candidateProfile: tailoredProfile,
+        targetCountry: params.targetCountry || (jdAnalysis.country as string),
+        pageBudget: params.pageBudget,
+        jobDescription: jd,
+        skipLLM: true,
+      });
+      resumeData = validation.reconciledResumeData;
+      const validationReport = {
+        passed: validation.passed,
+        metricDiscrepancies: validation.metricDiscrepancies,
+        dateDiscrepancies: validation.dateDiscrepancies,
+        ungroundedSkills: validation.ungroundedSkills,
+        miscategorizedSkills: validation.miscategorizedSkills,
+        sanitizationIssues: validation.sanitizationIssues,
+        fixesApplied: validation.fixesApplied,
+        prunedSkills: validation.prunedSkills,
+        relocatedSkills: validation.relocatedSkills,
+      };
 
       // ─── PHASE 6-7: ATS Scoring ───
       const { atsScore, atsBreakdown } = isLocalNonTest
@@ -795,6 +881,7 @@ Candidate`;
           resumeData,
           atsScore,
           atsBreakdown,
+          validationReport,
           coverLetter,
           networkingTips,
           interviewProbability,
@@ -2038,7 +2125,7 @@ Ashish Kumar Singh`;
       ],
       achievements: [
         'Architected a Module Federation-based micro-frontend platform supporting 6+ global engineering teams, delivering a 35% bundle size reduction and 40% page-speed improvement.',
-        'Built Go (Golang) microservices for high-performance backend data pipelines, reducing API latency by 40% and supporting 15M+ daily requests at UnitedHealth Group.',
+        'Built Go (Golang) microservices for high-performance backend data pipelines, reducing API latency by 40% and supporting 15M+ monthly requests at UnitedHealth Group.',
         'Led 0-to-1 platform builds from scratch — designed greenfield Go and Node.js services at DBS Bank and Walmart, owning full architecture through production.',
         'Improved Lighthouse score from 62 to 94 via Core Web Vitals optimizations and implemented DataDog + Grafana observability across Go and Node.js services.'
       ]
@@ -2379,7 +2466,7 @@ Ashish Kumar Singh`;
           'Prompt Design & Structured Outputs: Prompt Design (Few-Shot, Chain-of-Thought, System Prompts), Prompt Engineering, Structured Output (Pydantic Models, Instructor, JSON Schema, Function Calling), Hallucination Mitigation, Defensive Prompt Engineering',
           'LLM Evaluation & MLOps/LLMOps: LLM Evaluation (Ragas Framework, Deepeval, TruLens - Faithfulness, Answer Relevancy, Context Recall), MLOps / LLMOps, LangSmith Tracing, Model Registry, Token Cost & Latency Optimization, Production AI Systems, AI Solution from Exploration to Production',
           'Machine Learning Frameworks & Classical ML/NLP: PyTorch, TensorFlow, scikit-learn, Classical ML, Natural Language Processing (NLP), spaCy, NLTK, Named Entity Recognition (NER), Semantic Classification, Fine-Tuning (LoRA, PEFT)',
-          'Cloud & Container Orchestration: Microsoft Azure (Azure OpenAI Service, Azure AI Search, AKS, Azure Blob Storage), Amazon Web Services (AWS - EKS, Bedrock, S3, RDS, Lambda), Google Cloud (GCP), Docker, Kubernetes, Helm, CI/CD (GitHub Actions, GitLab CI/CD, Jenkins)',
+          'Cloud & Container Orchestration: Microsoft Azure (Azure OpenAI Service, AKS), Amazon Web Services (AWS - EKS), Docker, Kubernetes, CI/CD (GitHub Actions, GitLab CI/CD, Jenkins)',
           'Programming & Scripting Languages: Python (Asyncio, FastAPI, PyTest), TypeScript, Node.js, Go (Golang), Java (Spring Boot), SQL, Bash/Shell',
           'Databases & Distributed Systems: PostgreSQL (pgvector), Redis (Vector Cache, Semantic Caching), MongoDB, Apache Kafka, RabbitMQ, APIs, REST, gRPC, Microservices',
           'Observability & Monitoring: OpenTelemetry, Tracing, Monitoring, Prometheus, Grafana, DataDog, Sentry, Log Analysis',
@@ -2411,7 +2498,7 @@ Ashish Kumar Singh`;
           'HackerRank: Problem Solving (Advanced), Python (Advanced), SQL (Advanced)',
         ],
         achievements: [
-          'Enterprise Scale: Scaled distributed systems and AI platforms handling 15M+ daily requests with 99.95%+ availability.',
+          'Enterprise Scale: Scaled distributed systems and AI platforms handling 15M+ monthly requests with 99.95%+ availability.',
           'AI Latency & Reliability: Reduced retrieval hallucinations below 1.5% and optimized LLM endpoint latency by 40% using semantic caching and hybrid search.',
           '0-to-1 Leadership: Led platforms from initial research and exploration to high-throughput production.',
           'Automation & Cost Optimization: Slashed token overhead and infrastructure operational toil by 35-45% through robust IaC, CI/CD, and prompt engineering.',
@@ -2566,7 +2653,7 @@ Ashish Kumar Singh`;
           location: 'Noida, India',
           period: 'Oct 2023 – Present',
           bullets: [
-            'Architected and scaled high-performance distributed backend microservices and event streaming data pipelines using Go (Golang), Python (FastAPI), and Node.js, handling 15M+ daily requests with a 40% reduction in endpoint latency.',
+            'Architected and scaled high-performance distributed backend microservices and event streaming data pipelines using Go (Golang), Python (FastAPI), and Node.js, handling 15M+ requests/month with a 40% reduction in endpoint latency.',
             'Engineered resilient RESTful and gRPC microservice APIs integrated with PostgreSQL, Redis, and Apache Kafka, maintaining 99.95%+ service availability across enterprise healthcare platforms.',
             'Decoupled a monolithic healthcare web portal into independent React 18 micro-apps using Webpack Module Federation, allowing 6+ teams to ship releases independently.',
             'Optimized client-side application bundle sizes by 35% and improved Core Web Vitals (Lighthouse score 62 → 94), delivering a 40% uplift in web application load performance.',
@@ -2653,8 +2740,8 @@ Ashish Kumar Singh`;
         'AWS: Cloud Practitioner / Cloud-Native Architecture Specialization',
       ],
       achievements: [
-        'Distributed Scale: Built high-concurrency Go and Python microservices handling 15M+ daily requests with 40% latency reduction.',
-        'Engineered high-performance Go and Python microservices handling 15M+ daily requests with 40% latency reduction.',
+        'Distributed Scale: Built high-concurrency Go and Python microservices handling 15M+ monthly requests with 40% latency reduction.',
+        'Engineered high-performance Go and Python microservices handling 15M+ monthly requests with 40% latency reduction.',
         'Decoupled monolithic clinical portals into independent React micro-apps using Webpack Module Federation across 6+ distributed engineering teams.',
         'Optimized client-side web application performance, improving Lighthouse score from 62 to 94 and reducing bundle size by 35%.',
         'Maintained 99.95% production availability for high-throughput consumer banking and global retail e-commerce platforms.',
@@ -2668,7 +2755,14 @@ Ashish Kumar Singh`;
 
   // ─── FULL FALLBACK PIPELINE ───
   private async generateFullResumeFallback(
-    params: { jobDescription: string; jobTitle?: string; companyName?: string; strategy?: string },
+    params: {
+      jobDescription: string;
+      jobTitle?: string;
+      companyName?: string;
+      strategy?: string;
+      targetCountry?: string;
+      pageBudget?: ResumePageBudget;
+    },
     candidateProfile: Record<string, unknown>,
   ) {
     const skills = Array.from(new Set(
@@ -2707,7 +2801,16 @@ Ashish Kumar Singh`;
     }
 
     const rawResumeData = this.buildFallbackResume(jdAnalysis, strategy);
-    const resumeData = this.sanitizeResumeForTargetRole(rawResumeData, jdAnalysis, strategy);
+    const roleSanitizedResume = this.sanitizeResumeForTargetRole(rawResumeData, jdAnalysis, strategy);
+    const validation = await validateAndReconcileResume({
+      resumeData: roleSanitizedResume,
+      candidateProfile,
+      targetCountry: params.targetCountry || jdAnalysis.country,
+      pageBudget: params.pageBudget,
+      jobDescription: params.jobDescription,
+      skipLLM: true,
+    });
+    const resumeData = validation.reconciledResumeData;
 
     return {
       success: true,
@@ -2716,6 +2819,15 @@ Ashish Kumar Singh`;
         strategy,
         strategyReason: `Fallback: using ${strategy} strategy based on job requirements`,
         resumeData,
+        validationReport: {
+          passed: validation.passed,
+          metricDiscrepancies: validation.metricDiscrepancies,
+          dateDiscrepancies: validation.dateDiscrepancies,
+          ungroundedSkills: validation.ungroundedSkills,
+          miscategorizedSkills: validation.miscategorizedSkills,
+          sanitizationIssues: validation.sanitizationIssues,
+          fixesApplied: validation.fixesApplied,
+        },
         atsScore: 78,
         atsBreakdown: { keywordMatch: 75, experienceMatch: 80, skillsMatch: 72, formattingScore: 95 },
         coverLetter: `Dear Hiring Manager,\n\nI am excited to apply for the ${params.jobTitle || 'Software Engineer'} position at ${params.companyName || 'your company'}. With 10+ years of experience in ${skills.slice(0, 4).join(', ')}, I am confident in my ability to contribute immediately.\n\nI welcome the opportunity to discuss how my experience aligns with your requirements.\n\nBest regards,\nAshish Kumar Singh`,
@@ -3035,6 +3147,9 @@ Ashish Kumar Singh`;
     resumeContent?: string;
     maxIterations?: number;
     targetScore?: number;
+    targetCountry?: string;
+    pageBudget?: ResumePageBudget;
+    userId?: string;
   }) {
     this.logger.log(`[ApplicationPackage] Starting full package generation for: ${params.jobTitle || 'N/A'}`);
 
@@ -3047,9 +3162,10 @@ Ashish Kumar Singh`;
     }
 
     const jd = params.jobDescription;
+    const resolvedBase = await this.resolveCandidateProfile(params.userId);
     const candidateProfile = params.resumeContent
-      ? this.buildCandidateProfileFromText(params.resumeContent)
-      : this.getCandidateMasterProfile();
+      ? this.buildCandidateProfileFromText(params.resumeContent, resolvedBase)
+      : resolvedBase;
     const maxIterations = params.maxIterations || MAX_ATS_ITERATIONS;
     const targetScore = params.targetScore || TARGET_ATS_SCORE;
 
@@ -3068,7 +3184,7 @@ Ashish Kumar Singh`;
       this.logger.log('[ApplicationPackage] Phase 4-5: Generating resume');
       const tailoredProfile = params.resumeContent
         ? candidateProfile
-        : this.getCandidateMasterProfile(strategy);
+        : await this.resolveCandidateProfile(params.userId, undefined, strategy);
 
       const initialResume = await this.phaseGenerateResume(jdAnalysis, strategy, tailoredProfile, jd);
 
@@ -3093,8 +3209,17 @@ Ashish Kumar Singh`;
         `stopped: ${optimizationResult.stoppedReason}`,
       );
 
-      // ─── DETERMINISTIC ROLE PURITY SANITIZATION ───
-      const sanitizedResume = this.sanitizeResumeForTargetRole(optimizedResume, jdAnalysis, strategy);
+      // ─── DETERMINISTIC ROLE PURITY SANITIZATION + PRE-RENDER VALIDATOR GATE ───
+      const roleSanitizedResume = this.sanitizeResumeForTargetRole(optimizedResume, jdAnalysis, strategy);
+      const pkgValidation = await validateAndReconcileResume({
+        resumeData: roleSanitizedResume,
+        candidateProfile: tailoredProfile,
+        targetCountry: params.targetCountry || jdAnalysis.country,
+        pageBudget: params.pageBudget,
+        jobDescription: jd,
+        skipLLM: true,
+      });
+      const sanitizedResume = pkgValidation.reconciledResumeData;
 
       // ─── PHASE 6-7: Final ATS Scoring (on optimized resume) ───
       this.logger.log('[ApplicationPackage] Phase 6-7: Final ATS scoring');
@@ -3203,6 +3328,92 @@ Ashish Kumar Singh`;
       this.logger.error(`[ApplicationPackage] Pipeline failed: ${error instanceof Error ? error.message : 'Unknown'}`);
       return await this.generateFullResumeFallback(params, candidateProfile);
     }
+  }
+
+  async validateResume(params: {
+    resumeData: Record<string, unknown>;
+    candidateProfile?: Record<string, unknown>;
+    targetCountry?: string;
+    pageBudget?: ResumePageBudget;
+    jobDescription?: string;
+    skipLLM?: boolean;
+    userId?: string;
+  }) {
+    const resolvedProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
+    const validation = await validateAndReconcileResume({
+      resumeData: params.resumeData as Record<string, any>,
+      candidateProfile: resolvedProfile as Record<string, any>,
+      targetCountry: params.targetCountry,
+      pageBudget: params.pageBudget,
+      jobDescription: params.jobDescription,
+      skipLLM: params.skipLLM ?? true,
+    });
+    return {
+      success: true,
+      data: validation,
+    };
+  }
+
+  async critiqueResume(params: {
+    resumeContent?: string;
+    resumeData?: Record<string, unknown>;
+    jobDescription?: string;
+    jobTitle?: string;
+    companyName?: string;
+    candidateProfile?: Record<string, unknown>;
+    targetCountry?: string;
+    skipLLM?: boolean;
+    userId?: string;
+  }) {
+    const critic = this.resumeCriticAgent || new ResumeCriticAgent();
+    const resolvedProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
+    const report = await critic.critique({
+      resumeContent: params.resumeContent,
+      resumeData: params.resumeData as Record<string, any> | undefined,
+      jobDescription: params.jobDescription,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      candidateProfile: resolvedProfile as Record<string, any> | undefined,
+      targetCountry: params.targetCountry,
+      skipLLM: params.skipLLM,
+    });
+    return {
+      success: true,
+      data: report,
+    };
+  }
+
+  async critiqueAndFixResume(params: {
+    resumeContent?: string;
+    resumeData?: Record<string, unknown>;
+    jobDescription?: string;
+    jobTitle?: string;
+    companyName?: string;
+    candidateProfile?: Record<string, unknown>;
+    critiqueReport?: any;
+    targetCountry?: string;
+    pageBudget?: ResumePageBudget;
+    skipLLM?: boolean;
+    userId?: string;
+  }) {
+    const remediation = this.resumeRemediationAgent || new ResumeRemediationAgent();
+    const resolvedProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
+    const result = await remediation.remediate({
+      resumeContent: params.resumeContent,
+      resumeData: params.resumeData as Record<string, any> | undefined,
+      jobDescription: params.jobDescription,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      candidateProfile: resolvedProfile,
+      critiqueReport: params.critiqueReport,
+      targetCountry: params.targetCountry,
+      pageBudget: params.pageBudget,
+      skipLLM: params.skipLLM,
+    });
+    return {
+      success: true,
+      data: result,
+    };
   }
 }
 

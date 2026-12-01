@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, Logger, Optional } from '@nestjs/common';
 import { config } from '@visapilot/config';
 import { JobSource, VisaSponsorshipStatus, WorkMode, JobType } from '@visapilot/shared';
 import {
@@ -12,6 +12,7 @@ import {
 import { jobRepository, getPrismaClient } from '@visapilot/database';
 import type { Job } from '@visapilot/shared';
 import { VisaIntelligenceService } from './intelligence/visa-intelligence.service';
+import { ResumesService } from '../resumes/resumes.service';
 import {
   crawlerService,
   expandGlobalVisaQueries,
@@ -57,7 +58,8 @@ export class JobsService {
   constructor(
     @Inject('SearchAgent') private readonly searchAgent: SearchAgent,
     private readonly visaIntelligenceService: VisaIntelligenceService,
-  ) {}
+    @Optional() private readonly resumesService?: ResumesService,
+  ) { }
 
   async search(params: SearchParams) {
     this.logger.log(`[JobsService] Starting search for: "${params.query}"`);
@@ -369,9 +371,9 @@ export class JobsService {
     const backgroundIntentPromise = cachedIntent
       ? Promise.resolve(cachedIntent)
       : this.startBackgroundIntentExtraction(params, cacheKey).then((res) => {
-          if (res) resolvedAgentIntent = res;
-          return res;
-        });
+        if (res) resolvedAgentIntent = res;
+        return res;
+      });
 
     const intent = this.mergeEnrichedIntent(baseIntent, resolvedAgentIntent);
     const expandedSearchQuery = (
@@ -552,27 +554,27 @@ export class JobsService {
     const batchResult: FastVisaTableBatchResult =
       isLocalNonTest && ambiguousJobs.length === 0
         ? await extractFastVisaTableBatch(
-            candidateBatch.map(toBatchInput),
-            {
-              query: params.query,
-              skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
-              targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
-              requiresVisa,
-              timeoutBudgetMs: 0,
-            },
-            llm,
-          )
+          candidateBatch.map(toBatchInput),
+          {
+            query: params.query,
+            skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
+            targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
+            requiresVisa,
+            timeoutBudgetMs: 0,
+          },
+          llm,
+        )
         : await extractFastVisaTableBatch(
-            candidateBatch.map(toBatchInput),
-            {
-              query: params.query,
-              skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
-              targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
-              requiresVisa,
-              timeoutBudgetMs: remainingBatchBudgetMs,
-            },
-            llm,
-          );
+          candidateBatch.map(toBatchInput),
+          {
+            query: params.query,
+            skills: userProfile?.skills?.length ? userProfile.skills : finalIntent.semanticRequirements.skills,
+            targetCountries: params.country ? [params.country] : userProfile?.targetCountries,
+            requiresVisa,
+            timeoutBudgetMs: remainingBatchBudgetMs,
+          },
+          llm,
+        );
 
     const rowByUrlOrTitle = new Map<string, FastVisaTableRow>();
     for (const row of batchResult.rows) {
@@ -601,10 +603,10 @@ export class JobsService {
         },
         visa: job.visaSponsorshipData
           ? {
-              status: job.visaSponsorshipData.status,
-              type: job.visaSponsorshipData.type,
-              evidence: job.visaSponsorshipData.evidence,
-            }
+            status: job.visaSponsorshipData.status,
+            type: job.visaSponsorshipData.type,
+            evidence: job.visaSponsorshipData.evidence,
+          }
           : undefined,
         visaRelocationSignal: tableRow?.visaRelocationSignal,
         semanticMatch: tableRow?.matchScore ?? job.matchScore ?? 0,
@@ -704,7 +706,7 @@ export class JobsService {
 
       if (relevantBatch.length === 0) continue;
 
-      this.persistJobsAsync(relevantBatch).catch(() => {});
+      this.persistJobsAsync(relevantBatch).catch(() => { });
 
       relevantBatch.sort((a: any, b: any) => {
         const diff = (b.matchScore || 0) - (a.matchScore || 0);
@@ -728,21 +730,21 @@ export class JobsService {
         },
         visa: job.visaSponsorshipData
           ? {
-              status: job.visaSponsorshipData.status,
-              type: job.visaSponsorshipData.type,
-              evidence: job.visaSponsorshipData.evidence,
-            }
+            status: job.visaSponsorshipData.status,
+            type: job.visaSponsorshipData.type,
+            evidence: job.visaSponsorshipData.evidence,
+          }
           : undefined,
         visaRelocationSignal:
           job.visaClassification?.category === 'VISA_SPONSORED'
             ? 'Visa Sponsored'
             : job.visaClassification?.category === 'KNOWN_SPONSOR_SILENT'
-            ? 'Known Sponsor (Silent)'
-            : job.visaClassification?.category === 'RELOCATION_PROVIDED'
-            ? 'Relocation Provided'
-            : job.visaClassification?.category === 'NOT_SPONSORED'
-            ? 'No Sponsorship'
-            : 'Check JD',
+              ? 'Known Sponsor (Silent)'
+              : job.visaClassification?.category === 'RELOCATION_PROVIDED'
+                ? 'Relocation Provided'
+                : job.visaClassification?.category === 'NOT_SPONSORED'
+                  ? 'No Sponsorship'
+                  : 'Check JD',
         semanticMatch: job.matchScore || 0,
       }));
 
@@ -1271,6 +1273,42 @@ export class JobsService {
 
     const tailoredResumePdfUrl = `/api/v1/resumes/${jobId}/tailored.pdf`;
 
+    let localPdfPath: string | undefined;
+    if (this.resumesService) {
+      try {
+        const snapshot = {
+          basics: {
+            name: candidateProfile.fullName,
+            title: persona.title || job.title || 'Senior Software Engineer',
+            location: `${candidateProfile.currentCity}, ${candidateProfile.currentCountry}`,
+            email: candidateProfile.email,
+            phone: candidateProfile.phone,
+            linkedin: candidateProfile.linkedInUrl,
+            github: candidateProfile.githubUrl,
+            portfolio: candidateProfile.portfolioUrl,
+            summary: persona.signatureExperience,
+          },
+          experience: (candidateProfile.workExperience || []).map((w) => ({
+            company: w.company,
+            role: w.role,
+            bullets: w.highlights || [],
+          })),
+          skillsFlat: dbProfile?.skills?.length
+            ? [`Core Skills: ${dbProfile.skills.join(', ')}`]
+            : [],
+          metadata: { targetCountry },
+        };
+        const renderedPdf = await this.resumesService.materializeJobPdf(jobId, snapshot, {
+          targetCountry,
+        });
+        localPdfPath = renderedPdf.filePath;
+      } catch (pdfErr) {
+        this.logger.warn(
+          `[PrepareApplication] PDF materialization skipped: ${pdfErr instanceof Error ? pdfErr.message : pdfErr}`,
+        );
+      }
+    }
+
     const answersMap: Record<string, string> = {};
     for (const ans of formAnswers) {
       answersMap[ans.fieldId] = ans.selectedOptionValue || ans.suggestedAnswer;
@@ -1295,6 +1333,7 @@ export class JobsService {
           focus: persona.focus,
         },
         tailoredResumePdfUrl,
+        localPdfPath,
         formAnswers,
         autofillPlan,
       },

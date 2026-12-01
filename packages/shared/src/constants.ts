@@ -301,7 +301,7 @@ export const SKILL_ALIASES: Record<string, string[]> = {
   'machine learning': ['ml', 'classical ml', 'machine learning engineering'],
   'nlp': ['natural language processing', 'text processing', 'spacy', 'nltk', 'named entity recognition', 'ner'],
   'natural language processing': ['nlp', 'text processing'],
-  'azure openai': ['azure openai service', 'azure ai', 'azure ai search'],
+  'azure openai': ['azure openai service', 'azure openai api'],
   'project ownership': ['ownership', 'end-to-end ownership', 'technical ownership', 'lead ownership'],
   'mentoring': ['mentor', 'coaching', 'mentorship', 'team mentoring'],
   'international collaboration': ['global teams', 'cross-border collaboration', 'distributed teams'],

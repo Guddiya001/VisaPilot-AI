@@ -25,7 +25,35 @@ export function sanitizeAtsText(text: string): string {
   let result = text;
 
   // 1. Strip zero-width characters, soft hyphens, and bidirectional control glyphs
-  result = result.replace(/[\u200B\u200C\u200D\uFEFF\u00AD\u200E\u200F]/g, '');
+  result = result.replace(/[\uFFFD\u200B\u200C\u200D\uFEFF\u00AD\u200E\u200F]/g, '');
+  result = result.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+
+  // 1b. Strip leaked LaTeX math delimiters ($CI/CD$) while keeping legitimate dollar values ($100K)
+  result = result.replace(/\$\$([^\n$]+?)\$\$/g, '$1');
+  result = result.replace(/\$(?!\d)([^\$\n]{1,64}?)\$/g, (full, inner: string) => {
+    const trimmed = inner.trim();
+    if (!trimmed || /^\d+(?:[.,]\d+)?\s*[kKmMbB+]?$/.test(trimmed)) return full;
+    return trimmed;
+  });
+  result = result
+    .replace(/\\textbf\{([^}]*)\}/g, '$1')
+    .replace(/\\textit\{([^}]*)\}/g, '$1')
+    .replace(/\\texttt\{([^}]*)\}/g, '$1');
+
+  // 1c. Repair PDF font/OCR Al -> AI glyph confusion
+  result = result
+    .replace(/\b(Open|Gen|Agentic|Azure|Core)Al\b/g, '$1AI')
+    .replace(/\bAl\s*\/\s*ML\b/g, 'AI/ML')
+    .replace(/\bML\s*\/\s*Al\b/g, 'ML/AI')
+    .replace(
+      /\b(Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure)\s+Al\b/g,
+      '$1 AI',
+    )
+    .replace(
+      /\bAl(?=\s+(?:Engineer|Engineering|Platform|Agents?|Systems?|Models?|Search|Workflows?|Driven|Powered|Native|Tools?|Services?|Solutions?)\b)/g,
+      'AI',
+    )
+    .replace(/\bAl-(native|powered|driven|assisted|first|based)\b/g, 'AI-$1');
 
   // 2. Normalize non-breaking and special spaces to standard space
   result = result.replace(/[\u00A0\u202F\u2007]/g, ' ');

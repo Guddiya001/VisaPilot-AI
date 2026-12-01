@@ -3,9 +3,10 @@ import { AiController } from './ai.controller';
 import { HealthController } from './health.controller';
 import { AiService } from './ai.service';
 import { AIServiceModule } from './ai-service.module';
+import { UsersModule } from '../users/users.module';
 
 @Module({
-  imports: [AIServiceModule],
+  imports: [AIServiceModule, UsersModule],
   controllers: [AiController, HealthController],
   providers: [AiService],
   exports: [AiService],

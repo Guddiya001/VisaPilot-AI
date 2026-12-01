@@ -1,7 +1,12 @@
 // Resume Builder TypeScript Types
 // Matches the data model from D:\ResumeBuilder in React
 
-import { CandidateProfile } from "@visapilot/shared";
+import {
+  CandidateProfile,
+  SupportedResumeCountry,
+  ResumePageBudget,
+  ResumePageSize,
+} from "@visapilot/shared";
 
 export interface ResumeBasics {
   name: string;
@@ -53,6 +58,12 @@ export interface ResumeMetadata {
   template?: string;
   theme?: string;
   lastUpdated?: string;
+  targetCountry?: SupportedResumeCountry;
+  countryName?: string;
+  pageSize?: ResumePageSize;
+  pageDimensions?: string;
+  pageBudget?: ResumePageBudget;
+  visaBadge?: string;
   [key: string]: any;
 }
 
@@ -1452,7 +1463,7 @@ export const AI_VERSION_RESUME_DATA: ResumeData = {
     "Prompt Design & Structured Outputs: Prompt Engineering, Defensive Prompting (Few-Shot Reasoning, Chain-of-Thought, System Instructions), Structured Output Enforcement (Pydantic Models, Instructor, JSON Schema, Function Calling), Hallucination Mitigation",
     "LLM Evaluation & MLOps/LLMOps: LLM Evaluation (Ragas Framework, DeepEval, TruLens - Faithfulness, Answer Relevancy, Context Recall), MLOps / LLMOps, LangSmith Distributed Tracing, Model Registry, Token Cost & Latency Optimization, Production AI Deployment, AI Solution from Exploration to Production",
     "Machine Learning Frameworks & Classical ML/NLP: PyTorch, TensorFlow, scikit-learn, Classical ML (RandomForest, XGBoost, Logistic Regression), Natural Language Processing (NLP), spaCy, NLTK, Named Entity Recognition (NER), Semantic Classification, Fine-Tuning (LoRA, PEFT)",
-    "Cloud AI Services & Container Orchestration: Microsoft Azure (Azure OpenAI Service, Azure AI Search, AKS, Azure Blob Storage), Amazon Web Services (AWS - Bedrock, EKS, EC2, S3), Docker, Kubernetes, Helm",
+    "Cloud AI Services & Container Orchestration: Microsoft Azure (Azure OpenAI Service, AKS), Amazon Web Services (AWS - EKS, EC2, S3), Docker, Kubernetes, Helm",
     "Programming & Scripting Languages: Python (Asyncio, FastAPI, PyTest), TypeScript, Node.js, Go (Golang), Java (Spring Boot), SQL, Bash",
     "Databases & Event Ingestion: PostgreSQL (pgvector, Streaming Replication), MongoDB, Redis (Semantic Caching), RabbitMQ, Apache Kafka",
     "Observability & Reliability: OpenTelemetry, LangSmith, Prometheus, Grafana, Loki, Sentry, Alert Management, SLIs / SLOs / Error Budgets, HIPAA & Healthcare Privacy Compliance",

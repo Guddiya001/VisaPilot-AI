@@ -16,9 +16,11 @@ import {
   ChevronDown,
   ChevronUp,
   Send,
+  Share2,
 } from 'lucide-react';
 import Link from 'next/link';
-import { jobsApi, applicationsApi, autoApplyApi } from '@/lib/api';
+import { jobsApi, applicationsApi, autoApplyApi, resumesApi } from '@/lib/api';
+import { trackJdApplicationWithShareLink } from '@/lib/sharedApplication';
 
 export interface AutoApplyTargetJob {
   id?: string;
@@ -27,6 +29,7 @@ export interface AutoApplyTargetJob {
   location?: string;
   country?: string;
   description?: string;
+  requirements?: string;
   applyUrl?: string;
 }
 
@@ -95,6 +98,8 @@ export function PrepareAutoApplyModal({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedPlan, setCopiedPlan] = useState(false);
   const [markedApplied, setMarkedApplied] = useState(false);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [queueState, setQueueState] = useState<'idle' | 'queueing' | 'queued' | 'error'>('idle');
   const [queueMessage, setQueueMessage] = useState('');
 
@@ -232,12 +237,35 @@ export function PrepareAutoApplyModal({
     const plan = buildUpdatedPlanPayload();
     if (!plan) return;
     const safeSlug = (job?.company || 'job').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
     const scriptContent = `// VisaPilot AI Supervised Playwright Runner (${String(plan.atsProvider || 'ATS').toUpperCase()})
 // Run: npm install playwright && node auto-apply-${safeSlug}.mjs
 import { chromium } from 'playwright';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 const PLAN = ${JSON.stringify(plan, null, 2)};
+const API_BASE_URL = process.env.VISAPILOT_API_URL || '${origin}';
+
+async function resolveResumeFile(candidatePathOrUrl) {
+  const override = process.env.RESUME_PDF_PATH;
+  if (override && fs.existsSync(override)) return override;
+  const raw = String(candidatePathOrUrl || PLAN.resumePdfPath || '').trim();
+  if (!raw) return null;
+  if (fs.existsSync(raw)) return raw;
+  const targetUrl = raw.startsWith('http') ? raw : raw.startsWith('/') ? API_BASE_URL.replace(/\\/$/, '') + raw : null;
+  if (!targetUrl) return null;
+  try {
+    const res = await fetch(targetUrl);
+    if (!res.ok) return null;
+    const outPath = path.join(os.tmpdir(), 'visapilot-tailored-${safeSlug}.pdf');
+    fs.writeFileSync(outPath, Buffer.from(await res.arrayBuffer()));
+    return outPath;
+  } catch {
+    return null;
+  }
+}
 
 async function run() {
   if (!PLAN.applyUrl || !PLAN.applyUrl.startsWith('http')) {
@@ -251,7 +279,7 @@ async function run() {
       const locator = page.locator(step.selector).first();
       await locator.waitFor({ state: 'attached', timeout: 4000 });
       if (step.action === 'upload') {
-        const resumeFile = process.env.RESUME_PDF_PATH || step.value;
+        const resumeFile = await resolveResumeFile(step.value);
         if (resumeFile && fs.existsSync(resumeFile)) await locator.setInputFiles(resumeFile);
       } else if (step.action === 'select') {
         await locator.selectOption({ value: step.value }).catch(() => locator.selectOption({ label: step.value }));
@@ -330,49 +358,26 @@ run().catch((err) => { console.error(err); process.exit(1); });
 
   const handleMarkApplied = async () => {
     if (!job) return;
-    try {
-      await applicationsApi.create({
-        jobId: job.id,
-        companyName: job.company,
-        jobTitle: job.title,
-        location: job.location || 'Remote',
-        sourceUrl: customApplyUrl || job.applyUrl || '',
-        status: 'APPLIED',
-        notes: `Prepared via VisaPilot Auto-Apply (${prepared?.atsProvider || 'ATS'}, readiness ${prepared?.readinessScore ?? 100}%).`,
-      });
-    } catch {
-      // Continue cleanly with local tracker update
-    }
-    try {
-      const stored = localStorage.getItem('visapilot_applications');
-      const list = stored ? JSON.parse(stored) : [];
-      const updatedList = [
-        {
-          id: `app-auto-${Date.now()}`,
-          status: 'APPLIED',
-          appliedAt: new Date().toISOString(),
-          notes: `Prepared via VisaPilot Auto-Apply (${prepared?.atsProvider || 'ATS'}).`,
-          job: {
-            id: job.id || `job-${Date.now()}`,
-            title: job.title,
-            company: { name: job.company },
-            location: job.location || 'Remote',
-            url: customApplyUrl || job.applyUrl || '',
-            sourceUrl: customApplyUrl || job.applyUrl || '',
-          },
-        },
-        ...list.filter(
-          (a: any) =>
-            !(
-              a.job?.title === job.title &&
-              (typeof a.job?.company === 'string' ? a.job.company : a.job?.company?.name) ===
-                job.company
-            ),
-        ),
-      ];
-      localStorage.setItem('visapilot_applications', JSON.stringify(updatedList));
-    } catch {
-      // ignore storage errors
+    const tracked = await trackJdApplicationWithShareLink({
+      jobId: job.id,
+      companyName: job.company,
+      jobTitle: job.title,
+      location: job.location || 'Remote',
+      country: job.country,
+      description: job.description || `${job.title} at ${job.company}`,
+      requirements: job.requirements || '',
+      sourceUrl: customApplyUrl || job.applyUrl || '',
+      applyUrl: customApplyUrl || job.applyUrl || '',
+      status: 'APPLIED',
+      atsScore: prepared?.readinessScore,
+      targetCountry: prepared?.targetCountry,
+      notes: `Prepared via VisaPilot Auto-Apply (${prepared?.atsProvider || 'ATS'}, readiness ${prepared?.readinessScore ?? 100}%).`,
+    });
+    setShareUrl(tracked.shareUrl);
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      await navigator.clipboard.writeText(tracked.shareUrl).catch(() => undefined);
+      setCopiedShareLink(true);
+      setTimeout(() => setCopiedShareLink(false), 2500);
     }
     setMarkedApplied(true);
     onMarkedApplied?.();
@@ -736,7 +741,39 @@ run().catch((err) => { console.error(err); process.exit(1); });
               )}
             </div>
           )}
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {shareUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(shareUrl).catch(() => undefined);
+                    setCopiedShareLink(true);
+                    setTimeout(() => setCopiedShareLink(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                >
+                  {copiedShareLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Share2 className="w-3.5 h-3.5" />}
+                  {copiedShareLink ? 'Copied Share Link' : 'Copy Share Link'}
+                </button>
+                <Link
+                  href={shareUrl}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100"
+                >
+                  Open Shared View
+                </Link>
+              </>
+            )}
+            {prepared?.tailoredResumePdfUrl && (
+              <a
+                href={resumesApi.getTailoredPdfUrl(prepared.jobId || job.id || 'custom', { targetCountry: prepared.targetCountry })}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+              >
+                <Download className="w-3.5 h-3.5" /> Tailored PDF
+              </a>
+            )}
             {prepared?.autofillPlan && (
               <button
                 type="button"
@@ -769,7 +806,7 @@ run().catch((err) => { console.error(err); process.exit(1); });
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60"
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              {markedApplied ? 'Marked Applied' : 'Mark Applied'}
+              {markedApplied ? 'Marked Applied (Tracked)' : 'Mark Applied & Track JD'}
             </button>
           </div>
         </div>

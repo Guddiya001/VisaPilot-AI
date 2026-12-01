@@ -13,6 +13,8 @@ export * from './agents/visa-detection';
 export * from './agents/batch-visa-table';
 export * from './agents/resume-match';
 export * from './agents/resume-improvement';
+export * from './agents/resume-critic';
+export * from './agents/resume-remediation';
 export * from './agents/cover-letter';
 export * from './agents/interview';
 export * from './agents/learning';
@@ -41,5 +43,8 @@ export {
 export {
   sanitizeHumanResumeText,
   sanitizeResumeBullets,
+  stripLatexMarkup,
+  fixAiOcrArtifacts,
 } from './utils/resume-sanitizer';
+export * from './utils/validator';
 

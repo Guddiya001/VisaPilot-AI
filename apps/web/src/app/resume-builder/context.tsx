@@ -1,6 +1,11 @@
 'use client';
 
 import React, { createContext, useContext, useReducer, useEffect, useCallback, type ReactNode } from 'react';
+import {
+  applyResumeLocalization,
+  type SupportedResumeCountry,
+  type ResumePageBudget,
+} from './locales/resume_locales';
 import type {
   ResumeData,
   ResumeExperience,
@@ -118,6 +123,10 @@ type ResumeAction =
   // Bulk & Presets
   | { type: 'LOAD_SAMPLE' }
   | { type: 'LOAD_PRESET'; payload: ResumePresetId }
+  | {
+      type: 'SET_LOCALIZATION';
+      payload: { targetCountry?: SupportedResumeCountry; pageBudget?: ResumePageBudget };
+    }
   | { type: 'CLEAR_ALL' };
 
 // ─── Reducer ───────────────────────────────────────────────
@@ -432,6 +441,13 @@ function resumeReducer(state: ResumeData, action: ResumeAction): ResumeData {
         default:
           return JSON.parse(JSON.stringify(SAMPLE_RESUME_DATA));
       }
+    }
+
+    case 'SET_LOCALIZATION': {
+      return applyResumeLocalization(state, {
+        targetCountry: action.payload.targetCountry ?? state.metadata?.targetCountry,
+        pageBudget: action.payload.pageBudget ?? state.metadata?.pageBudget,
+      });
     }
 
     case 'CLEAR_ALL':

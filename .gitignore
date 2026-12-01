@@ -48,4 +48,6 @@ yarn-error.log*
 # Misc
 *.tsbuildinfo
 .eslintcache
+apps/api/uploads/
+uploads/
 

@@ -1,11 +1,16 @@
-import { Injectable, NotFoundException, ConflictException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, Logger, Optional } from '@nestjs/common';
 import { getPrismaClient } from '@visapilot/database';
-import { ApplicationStatus } from '@visapilot/shared';
+import { ApplicationStatus, normalizeTargetCountry } from '@visapilot/shared';
+import { ResumesService } from '../resumes/resumes.service';
 
 @Injectable()
 export class ApplicationsService {
   private readonly logger = new Logger(ApplicationsService.name);
   private readonly db = getPrismaClient();
+
+  constructor(
+    @Optional() private readonly resumesService?: ResumesService,
+  ) { }
 
   // ─── Include shape reused across queries ───────────────────────────────────
   private readonly appInclude = {
@@ -80,7 +85,7 @@ export class ApplicationsService {
     };
   }
 
-  // ─── CREATE / MANUAL ADD ────────────────────────────────────────────────────
+  // ─── CREATE / MANUAL ADD (WITH FULL JD + TAILORED RESUME + SHARE PATH) ────
   async create(
     userId: string,
     payload: {
@@ -92,7 +97,17 @@ export class ApplicationsService {
       companyName?: string;
       jobTitle?: string;
       location?: string;
+      country?: string;
       sourceUrl?: string;
+      applyUrl?: string;
+      description?: string;
+      requirements?: string;
+      tailoredResumeData?: Record<string, unknown>;
+      coverLetterText?: string;
+      atsScore?: number;
+      validationReport?: Record<string, unknown>;
+      targetCountry?: string;
+      pageBudget?: string;
     } | string,
     optionalNotes?: string,
   ): Promise<any> {
@@ -120,61 +135,223 @@ export class ApplicationsService {
       validUserId = demoUser.id;
     }
 
-    let targetJobId = data.jobId;
+    const isUuid = (val?: string) =>
+      Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val));
 
-    // If no jobId provided, create or find company and create a manual job
+    let targetJobId = isUuid(data.jobId) ? data.jobId : undefined;
+    if (targetJobId) {
+      const existingJob = await this.db.job.findUnique({ where: { id: targetJobId } });
+      if (!existingJob) {
+        targetJobId = undefined;
+      } else if (data.description && (!existingJob.description || existingJob.description.length < data.description.length)) {
+        await this.db.job.update({
+          where: { id: existingJob.id },
+          data: {
+            description: data.description,
+            ...(data.requirements ? { requirements: data.requirements } : {}),
+            ...(data.applyUrl || data.sourceUrl ? { applyUrl: data.applyUrl || data.sourceUrl } : {}),
+          },
+        });
+      }
+    }
+
+    // If no existing persisted jobId provided, create or find company and create/reuse job with FULL JD
     if (!targetJobId) {
-      if (!data.companyName || !data.jobTitle) {
+      const companyName = (data.companyName || (data.tailoredResumeData as any)?.jdAnalysis?.companyName || 'Target Company').trim();
+      const jobTitle = (data.jobTitle || (data.tailoredResumeData as any)?.jdAnalysis?.jobTitle || 'Software Engineer').trim();
+      if (!companyName || !jobTitle) {
         throw new NotFoundException('Either jobId or both companyName and jobTitle must be provided');
       }
 
-      // Upsert company
+      const targetUrl = (data.applyUrl || data.sourceUrl || '').trim();
+      const inferredCountry =
+        data.country ||
+        normalizeTargetCountry(data.targetCountry || data.location || data.description) ||
+        'Global';
+
       const company = await this.db.company.upsert({
-        where: { name: data.companyName.trim() },
+        where: { name: companyName },
         create: {
-          name: data.companyName.trim(),
+          name: companyName,
           industry: 'Technology',
           locations: data.location ? [data.location] : ['Remote'],
         },
         update: {},
       });
 
-      // Create manual job
-      const manualJob = await this.db.job.create({
+      const existingByUrl = targetUrl
+        ? await this.db.job.findFirst({
+          where: { sourceUrl: targetUrl, companyId: company.id },
+        })
+        : null;
+
+      if (existingByUrl) {
+        targetJobId = existingByUrl.id;
+        if (data.description && data.description.length > (existingByUrl.description?.length || 0)) {
+          await this.db.job.update({
+            where: { id: existingByUrl.id },
+            data: {
+              description: data.description,
+              ...(data.requirements ? { requirements: data.requirements } : {}),
+              ...(targetUrl ? { applyUrl: targetUrl } : {}),
+            },
+          });
+        }
+      } else {
+        const manualJob = await this.db.job.create({
+          data: {
+            title: jobTitle,
+            companyId: company.id,
+            location: data.location || 'Remote',
+            country: inferredCountry,
+            description: data.description?.trim() || `Custom tracked application for ${jobTitle} at ${companyName}.`,
+            requirements: data.requirements?.trim() || '',
+            source: 'MANUAL',
+            sourceUrl: targetUrl,
+            applyUrl: targetUrl || null,
+            workMode: /remote/i.test(data.location || '') ? 'REMOTE' : 'HYBRID',
+            type: 'FULL_TIME',
+            postedAt: new Date(),
+          },
+        });
+        targetJobId = manualJob.id;
+      }
+    }
+
+    let resolvedResumeVersionId = data.resumeVersionId;
+    let resolvedCoverLetterId = data.coverLetterId;
+    const tailoredPdfUrl = `/api/v1/resumes/${encodeURIComponent(targetJobId)}/tailored.pdf`;
+
+    if (data.tailoredResumeData && typeof data.tailoredResumeData === 'object') {
+      const resumeTitle = `Tailored: ${data.jobTitle || 'Role'}${data.companyName ? ` @ ${data.companyName}` : ''}`;
+      const resumeObj = data.tailoredResumeData as Record<string, any>;
+      const flatSkills = Array.isArray(resumeObj.skillsFlat)
+        ? resumeObj.skillsFlat.flatMap((line: string) =>
+          String(line).replace(/^[^:]+:\s*/, '').split(',').map((s) => s.trim()).filter(Boolean),
+        )
+        : [];
+      const plainSummary = [
+        resumeObj.basics?.name,
+        resumeObj.basics?.title,
+        resumeObj.basics?.summary,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const resume = await this.db.resume.create({
         data: {
-          title: data.jobTitle.trim(),
-          companyId: company.id,
-          location: data.location || 'Remote',
-          country: 'Global',
-          description: `Custom tracked application for ${data.jobTitle} at ${data.companyName}.`,
-          requirements: 'Standard role requirements',
-          source: 'MANUAL',
-          sourceUrl: data.sourceUrl || '',
-          workMode: 'REMOTE',
-          type: 'FULL_TIME',
-          postedAt: new Date(),
+          userId: validUserId,
+          title: resumeTitle.slice(0, 120),
+          status: 'ACTIVE',
+          skills: Array.from(new Set(flatSkills)).slice(0, 50),
+          summary: resumeObj.basics?.summary || '',
+          certifications: Array.isArray(resumeObj.certificates) ? resumeObj.certificates : [],
+          atsScore: typeof data.atsScore === 'number' ? data.atsScore : undefined,
         },
       });
 
-      targetJobId = manualJob.id;
+      const version = await this.db.resumeVersion.create({
+        data: {
+          resumeId: resume.id,
+          version: 1,
+          content: plainSummary || JSON.stringify(resumeObj).slice(0, 4000),
+          parsedData: resumeObj as any,
+          fileUrl: tailoredPdfUrl,
+          mimeType: 'application/pdf',
+          changes: `Tailored for JD (${targetJobId})`,
+        },
+      });
+      resolvedResumeVersionId = version.id;
+
+      if (this.resumesService) {
+        await this.resumesService
+          .materializeJobPdf(targetJobId, resumeObj, {
+            targetCountry: data.targetCountry || resumeObj?.metadata?.targetCountry,
+            pageBudget: (data.pageBudget || resumeObj?.metadata?.pageBudget) as any,
+          })
+          .catch(() => undefined);
+      }
+
+      const existingPkg = await this.db.applicationPackage
+        .findFirst({
+          where: { userId: validUserId, jobId: targetJobId },
+        })
+        .catch(() => null);
+      if (existingPkg) {
+        await this.db.applicationPackage
+          .update({
+            where: { id: existingPkg.id },
+            data: {
+              tailoredResume: resumeObj as any,
+              ...(data.coverLetterText ? { coverLetter: data.coverLetterText } : {}),
+              ...(typeof data.atsScore === 'number'
+                ? { atsMatchScore: { normalizedScore: data.atsScore } as any }
+                : {}),
+              ...(data.validationReport ? { iterationLog: data.validationReport as any } : {}),
+            },
+          })
+          .catch(() => null);
+      } else {
+        await this.db.applicationPackage
+          .create({
+            data: {
+              userId: validUserId,
+              jobId: targetJobId,
+              status: 'READY',
+              tailoredResume: resumeObj as any,
+              coverLetter: data.coverLetterText || null,
+              atsMatchScore: typeof data.atsScore === 'number' ? ({ normalizedScore: data.atsScore } as any) : undefined,
+              iterationLog: data.validationReport ? (data.validationReport as any) : undefined,
+            },
+          })
+          .catch(() => null);
+      }
     }
 
-    // Return existing application if already saved (upsert-like behaviour)
+    if (data.coverLetterText && data.coverLetterText.trim()) {
+      const cl = await this.db.coverLetter.create({
+        data: {
+          userId: validUserId,
+          jobId: targetJobId,
+          title: `Cover Letter: ${data.jobTitle || 'Role'} @ ${data.companyName || 'Company'}`.slice(0, 120),
+          content: data.coverLetterText.trim(),
+          companyName: data.companyName || undefined,
+          jobTitle: data.jobTitle || undefined,
+          tone: 'professional',
+          wordCount: data.coverLetterText.trim().split(/\s+/).length,
+          isGenerated: true,
+        },
+      });
+      resolvedCoverLetterId = cl.id;
+    }
+
+    // Return or update existing application if already saved
     const existing = await this.db.application.findUnique({
       where: { userId_jobId: { userId: validUserId, jobId: targetJobId } },
       include: this.appInclude,
     });
 
     if (existing) {
-      this.logger.log(`Application already exists for user=${validUserId} job=${targetJobId}`);
-      if (data.resumeVersionId || data.notes || data.status) {
-        return this.update(existing.id, {
-          resumeVersionId: data.resumeVersionId,
-          notes: data.notes,
-          status: data.status,
+      this.logger.log(`Application already exists for user=${validUserId} job=${targetJobId}; refreshing tracked details`);
+      if (resolvedResumeVersionId || resolvedCoverLetterId || data.notes || data.status) {
+        const updated = await this.update(existing.id, {
+          resumeVersionId: resolvedResumeVersionId ?? existing.resumeVersionId,
+          coverLetterId: resolvedCoverLetterId ?? existing.coverLetterId,
+          notes: data.notes ?? existing.notes ?? undefined,
+          status: data.status ?? (existing.status as ApplicationStatus),
         }, validUserId);
+        return {
+          ...updated,
+          sharePath: `/shared/applications/${existing.id}`,
+          tailoredPdfUrl,
+        };
       }
-      return { success: true, data: existing };
+      return {
+        success: true,
+        data: existing,
+        sharePath: `/shared/applications/${existing.id}`,
+        tailoredPdfUrl,
+      };
     }
 
     const application = await this.db.application.create({
@@ -182,17 +359,129 @@ export class ApplicationsService {
         userId: validUserId,
         jobId: targetJobId,
         status: data.status || ApplicationStatus.SAVED,
+        appliedAt: data.status === ApplicationStatus.APPLIED ? new Date() : null,
         notes: data.notes,
-        resumeVersionId: data.resumeVersionId,
-        coverLetterId: data.coverLetterId,
-        source: 'MANUAL',
-        sourceUrl: data.sourceUrl || '',
+        resumeVersionId: resolvedResumeVersionId,
+        coverLetterId: resolvedCoverLetterId,
+        source: data.tailoredResumeData ? 'AI_TAILORED' : 'MANUAL',
+        sourceUrl: data.applyUrl || data.sourceUrl || '',
       },
       include: this.appInclude,
     });
 
     this.logger.log(`Application created: ${application.id}`);
-    return { success: true, data: application };
+    return {
+      success: true,
+      data: application,
+      sharePath: `/shared/applications/${application.id}`,
+      tailoredPdfUrl,
+    };
+  }
+
+  // ─── PUBLIC SHARED APPLICATION SNAPSHOT ───────────────────────────────────
+  async getShared(id: string): Promise<any> {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw new NotFoundException('Shared application identifier required');
+
+    const app = await this.db.application.findUnique({
+      where: { id: cleanId },
+      include: this.appInclude,
+    });
+
+    if (app) {
+      const pkg = await this.db.applicationPackage
+        .findFirst({
+          where: { userId: app.userId, jobId: app.jobId },
+          orderBy: { updatedAt: 'desc' },
+        })
+        .catch(() => null);
+
+      const tailoredResume =
+        (app.resumeVersion?.parsedData as Record<string, unknown> | undefined) ||
+        (pkg?.tailoredResume as Record<string, unknown> | undefined) ||
+        null;
+
+      return {
+        success: true,
+        data: {
+          id: app.id,
+          status: app.status,
+          appliedAt: app.appliedAt,
+          createdAt: app.createdAt,
+          notes: app.notes,
+          sourceUrl: app.sourceUrl || app.job?.applyUrl || app.job?.sourceUrl,
+          job: {
+            id: app.job.id,
+            title: app.job.title,
+            location: app.job.location,
+            country: app.job.country,
+            description: app.job.description,
+            requirements: app.job.requirements,
+            applyUrl: app.job.applyUrl,
+            sourceUrl: app.job.sourceUrl,
+            visaSponsorship: app.job.visaSponsorship,
+            company: {
+              name: app.job.company?.name || 'Company',
+              industry: app.job.company?.industry,
+              website: app.job.company?.website,
+            },
+          },
+          tailoredResume,
+          coverLetter: app.coverLetter?.content || pkg?.coverLetter || null,
+          atsMatchScore:
+            pkg?.atsMatchScore ||
+            (app.resumeVersion?.resume?.atsScore
+              ? { normalizedScore: app.resumeVersion.resume.atsScore }
+              : null),
+          validationReport: pkg?.iterationLog || null,
+          tailoredPdfUrl: `/api/v1/resumes/${encodeURIComponent(app.jobId)}/tailored.pdf`,
+          sharePath: `/shared/applications/${app.id}`,
+        },
+      };
+    }
+
+    const pkgOnly = await this.db.applicationPackage
+      .findUnique({
+        where: { id: cleanId },
+        include: { job: { include: { company: true } } },
+      })
+      .catch(() => null);
+
+    if (pkgOnly) {
+      return {
+        success: true,
+        data: {
+          id: pkgOnly.id,
+          status: pkgOnly.status,
+          createdAt: pkgOnly.createdAt,
+          sourceUrl: pkgOnly.job?.applyUrl || pkgOnly.job?.sourceUrl,
+          job: {
+            id: pkgOnly.job.id,
+            title: pkgOnly.job.title,
+            location: pkgOnly.job.location,
+            country: pkgOnly.job.country,
+            description: pkgOnly.job.description,
+            requirements: pkgOnly.job.requirements,
+            applyUrl: pkgOnly.job.applyUrl,
+            sourceUrl: pkgOnly.job.sourceUrl,
+            visaSponsorship: pkgOnly.job.visaSponsorship,
+            company: {
+              name: pkgOnly.job.company?.name || 'Company',
+              industry: pkgOnly.job.company?.industry,
+              website: pkgOnly.job.company?.website,
+            },
+          },
+          tailoredResume: pkgOnly.tailoredResume,
+          coverLetter: pkgOnly.coverLetter,
+          atsMatchScore: pkgOnly.atsMatchScore,
+          validationReport: pkgOnly.iterationLog,
+          tailoredPdfUrl: `/api/v1/resumes/${encodeURIComponent(pkgOnly.jobId)}/tailored.pdf`,
+          sharePath: `/shared/applications/${pkgOnly.id}`,
+        },
+      };
+    }
+
+    throw new NotFoundException(`Shared application "${cleanId}" not found`);
   }
 
   // ─── UPDATE (FULL) ─────────────────────────────────────────────────────────

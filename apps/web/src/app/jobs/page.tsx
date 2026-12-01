@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { API_BASE, jobsApi, applicationsApi } from '@/lib/api';
+import { trackJdApplicationWithShareLink } from '@/lib/sharedApplication';
 import { PrepareAutoApplyModal, type AutoApplyTargetJob } from '@/components/PrepareAutoApplyModal';
 
 interface Job {
@@ -312,7 +313,7 @@ function JobsContent() {
     }
   }, []);
 
-  const handleSaveApplication = async (job: Job) => {
+  const handleSaveApplication = async (job: Job, statusOverride: 'SAVED' | 'APPLIED' = 'SAVED') => {
     const compName = typeof job.company === 'string' ? job.company : job.company?.name || 'Unknown Company';
     const key = `${job.title}::${compName}`;
 
@@ -323,60 +324,30 @@ function JobsContent() {
       return updated;
     });
 
-    // Save to local tracker storage
-    try {
-      const stored = localStorage.getItem('visapilot_applications');
-      const list = stored ? JSON.parse(stored) : [];
-      const exists = list.some((a: any) => {
-        const c = typeof a.job?.company === 'string' ? a.job.company : a.job?.company?.name || '';
-        return a.job?.title === job.title && c === compName;
-      });
+    const tracked = await trackJdApplicationWithShareLink({
+      jobId: job.id,
+      companyName: compName,
+      jobTitle: job.title,
+      location: job.location || 'Remote',
+      country: job.country,
+      description: job.description || `${job.title} at ${compName}`,
+      requirements: job.requirements || '',
+      sourceUrl: job.url || job.sourceUrl || '',
+      applyUrl: job.url || job.sourceUrl || '',
+      status: statusOverride,
+      notes: `${statusOverride === 'APPLIED' ? 'Applied' : 'Tracked'} from search (${job.title} at ${compName})`,
+    });
 
-      if (!exists) {
-        const newApp = {
-          id: `app-saved-${Date.now()}`,
-          status: 'SAVED',
-          appliedAt: new Date().toISOString(),
-          notes: `Saved from search: ${job.title} at ${compName}`,
-          job: {
-            id: job.id || `job-saved-${Date.now()}`,
-            title: job.title,
-            company: { name: compName },
-            location: job.location || 'Remote',
-            workMode: job.remote ? 'REMOTE' : 'HYBRID',
-            visaSponsorship: job.visa?.status || 'UNKNOWN',
-            url: job.url || job.sourceUrl || '',
-            sourceUrl: job.url || job.sourceUrl || '',
-            description: job.description || '',
-            requirements: job.requirements || '',
-          },
-        };
-        localStorage.setItem('visapilot_applications', JSON.stringify([newApp, ...list]));
-      }
-    } catch (err) {
-      console.warn('Failed to save to local tracker', err);
+    if (typeof navigator !== 'undefined' && navigator.clipboard && statusOverride === 'APPLIED') {
+      await navigator.clipboard.writeText(tracked.shareUrl).catch(() => undefined);
     }
 
-    setToastMessage(`✓ Saved "${job.title}" to Application Tracking System!`);
-    setTimeout(() => setToastMessage(null), 4000);
-
-    // Sync with backend if logged in
-    try {
-      if (job.id) {
-        await applicationsApi.create(job.id);
-      } else {
-        await applicationsApi.create({
-          companyName: compName,
-          jobTitle: job.title,
-          location: job.location || 'Remote',
-          sourceUrl: job.url || job.sourceUrl || undefined,
-          status: 'SAVED',
-          notes: job.description ? job.description.slice(0, 300) : undefined,
-        });
-      }
-    } catch (err) {
-      console.warn('Backend sync failed (saved locally to Application Tracking System)', err);
-    }
+    setToastMessage(
+      statusOverride === 'APPLIED'
+        ? `✓ Tracked "${job.title}" with JD! Share link copied (${tracked.id})`
+        : `✓ Saved "${job.title}" with JD! (${tracked.id})`,
+    );
+    setTimeout(() => setToastMessage(null), 4500);
   };
 
   // Fetch jobs on mount using URL params
@@ -761,6 +732,7 @@ function JobsContent() {
                           location: job.location,
                           country: job.country,
                           description: job.description,
+                          requirements: job.requirements,
                           applyUrl: job.url || job.sourceUrl,
                         })
                       }
@@ -774,6 +746,9 @@ function JobsContent() {
                       href={job.url || job.sourceUrl || '#'}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={() => {
+                        void handleSaveApplication(job, 'APPLIED');
+                      }}
                       className="inline-flex items-center text-xs font-medium text-primary-600 hover:text-primary-800 py-1.5 px-1"
                     >
                       Apply ↗

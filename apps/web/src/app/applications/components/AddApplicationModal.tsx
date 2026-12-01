@@ -22,6 +22,7 @@ export function AddApplicationModal({
   const [jobTitle, setJobTitle] = useState('');
   const [location, setLocation] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
+  const [description, setDescription] = useState('');
   const [status, setStatus] = useState<ApplicationStatus>('APPLIED');
   const [resumeId, setResumeId] = useState(resumes[0]?.id || '');
   const [notes, setNotes] = useState('');
@@ -46,6 +47,7 @@ export function AddApplicationModal({
       jobTitle: jobTitle.trim(),
       location: location.trim() || 'Remote',
       sourceUrl: sourceUrl.trim() || undefined,
+      description: description.trim() || undefined,
       status,
       resumeVersionId: selectedResume?.latestVersionId,
       notes: notes.trim() || undefined,
@@ -56,6 +58,7 @@ export function AddApplicationModal({
       setJobTitle('');
       setLocation('');
       setSourceUrl('');
+      setDescription('');
       setNotes('');
     };
 
@@ -95,6 +98,7 @@ export function AddApplicationModal({
         title: payload.jobTitle,
         company: { name: payload.companyName },
         location: payload.location,
+        description: payload.description || '',
         workMode: payload.location.toLowerCase().includes('remote') ? 'REMOTE' : 'HYBRID',
         visaSponsorship: 'UNKNOWN',
         url: payload.sourceUrl,
@@ -246,6 +250,19 @@ export function AddApplicationModal({
                 </select>
               </div>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">
+              Job Description (JD)
+            </label>
+            <textarea
+              placeholder="Paste the full job description or key requirements so they stay tracked and shareable..."
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full text-xs font-medium p-3 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-primary-500 text-gray-900"
+            />
           </div>
 
           <div>

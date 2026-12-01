@@ -25,10 +25,13 @@ import {
   Save,
   Loader2,
   Zap,
+  Share2,
+  Download,
 } from 'lucide-react';
 import Link from 'next/link';
 import { Application, ApplicationStatus, UserResume, InterviewRound } from './types';
-import { applicationsApi, aiApi } from '@/lib/api';
+import { applicationsApi, aiApi, resumesApi } from '@/lib/api';
+import { buildShareableApplicationUrl } from '@/lib/sharedApplication';
 import { PrepareAutoApplyModal } from '@/components/PrepareAutoApplyModal';
 
 interface ApplicationDetailDrawerProps {
@@ -71,6 +74,7 @@ export function ApplicationDetailDrawer({
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [showAutoApply, setShowAutoApply] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   // AI Interview Prep
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
@@ -311,7 +315,7 @@ Candidate`;
               <h2 className="text-xl font-bold text-gray-900 mt-2 truncate">
                 {application.job.title}
               </h2>
-              <div className="flex items-center gap-3 mt-1.5 text-xs text-gray-500">
+              <div className="flex flex-wrap items-center gap-3 mt-1.5 text-xs text-gray-500">
                 {application.job.location && (
                   <span className="flex items-center gap-1">
                     <MapPin className="w-3.5 h-3.5 text-gray-400" />
@@ -326,6 +330,58 @@ Candidate`;
                     className="flex items-center gap-1 text-primary-600 hover:text-primary-700 font-medium"
                   >
                     View Job Posting <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url =
+                      (application as any).shareUrl ||
+                      buildShareableApplicationUrl(
+                        {
+                          id: application.id,
+                          status: application.status,
+                          appliedAt: application.appliedAt,
+                          notes: application.notes,
+                          sourceUrl: application.job.url || application.job.sourceUrl,
+                          job: {
+                            id: application.job.id,
+                            title: application.job.title,
+                            location: application.job.location,
+                            description: application.job.description || '',
+                            requirements: application.job.requirements || '',
+                            sourceUrl: application.job.sourceUrl || application.job.url,
+                            visaSponsorship: application.job.visaSponsorship,
+                            company: { name: companyName },
+                          },
+                          tailoredResume: (application.resumeVersion as any)?.parsedData || null,
+                          tailoredPdfUrl: application.job.id ? resumesApi.getTailoredPdfUrl(application.job.id) : undefined,
+                        },
+                        String(application.id).startsWith('app-'),
+                      );
+                    navigator.clipboard?.writeText(url).catch(() => undefined);
+                    setCopiedShareLink(true);
+                    setTimeout(() => setCopiedShareLink(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold border border-indigo-200"
+                >
+                  {copiedShareLink ? <Check className="w-3 h-3 text-emerald-600" /> : <Share2 className="w-3 h-3" />}
+                  {copiedShareLink ? 'Share Link Copied' : 'Copy Share Link'}
+                </button>
+                <Link
+                  href={`/shared/applications/${encodeURIComponent(application.id)}`}
+                  className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-700 font-semibold"
+                >
+                  Open Shared View <ExternalLink className="w-3 h-3" />
+                </Link>
+                {application.job?.id && (
+                  <a
+                    href={resumesApi.getTailoredPdfUrl(application.job.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-800 font-semibold"
+                  >
+                    <Download className="w-3 h-3" /> Tailored PDF
                   </a>
                 )}
               </div>

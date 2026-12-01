@@ -130,6 +130,8 @@ export const aiApi = {
     companyName?: string;
     strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
     resumeContent?: string;
+    targetCountry?: string;
+    pageBudget?: '1-page' | '2-page';
   }) {
     return request<{
       jdAnalysis: {
@@ -152,6 +154,15 @@ export const aiApi = {
       strategy: 'A' | 'B' | 'C' | 'D' | 'E';
       strategyReason: string;
       resumeData: Record<string, unknown>;
+      validationReport?: {
+        passed: boolean;
+        metricDiscrepancies: Array<{ type: string; section: string; message: string }>;
+        dateDiscrepancies: Array<{ type: string; section: string; message: string }>;
+        ungroundedSkills: string[];
+        miscategorizedSkills: Array<{ skill: string; fromCategory: string; toCategory: string }>;
+        sanitizationIssues: string[];
+        fixesApplied: string[];
+      };
       atsScore: number;
       atsBreakdown: {
         keywordMatch: number;
@@ -216,6 +227,73 @@ export const aiApi = {
     skills: string[];
   }) {
     return request<{ coverLetter: string }>('/ai/generate-cover-letter', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  critiqueResume(params: {
+    resumeContent?: string;
+    resumeData?: Record<string, unknown>;
+    jobDescription?: string;
+    jobTitle?: string;
+    companyName?: string;
+    targetCountry?: string;
+  }) {
+    return request<{
+      verdict: 'PASS' | 'NEEDS_REVISION' | 'REJECT';
+      overallScore: number;
+      lensScores: { recruiter: number; hr: number; engineeringCritic: number };
+      issues: Array<{
+        id: string;
+        persona: 'RECRUITER' | 'HR' | 'CRITIC';
+        severity: 'CRITICAL' | 'MAJOR' | 'MINOR';
+        category: string;
+        section: string;
+        evidenceSnippet: string;
+        problem: string;
+        fixInstruction: string;
+      }>;
+      strengths: string[];
+      summary: string;
+    }>('/ai/critique-resume', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  critiqueAndFixResume(params: {
+    resumeContent?: string;
+    resumeData?: Record<string, unknown>;
+    jobDescription?: string;
+    jobTitle?: string;
+    companyName?: string;
+    critiqueReport?: Record<string, unknown>;
+    targetCountry?: string;
+    pageBudget?: '1-page' | '2-page';
+  }) {
+    return request<{
+      originalScore: number;
+      fixedScore: number;
+      initialVerdict: string;
+      finalVerdict: string;
+      initialCritique?: any;
+      finalCritique?: any;
+      fixedResumeData?: Record<string, any>;
+      fixedResumeText: string;
+      changes: Array<{
+        issueId: string;
+        persona: 'RECRUITER' | 'HR' | 'CRITIC';
+        section: string;
+        before: string;
+        after: string;
+        resolutionNote: string;
+        appliedDeterministically: boolean;
+      }>;
+      resolvedIssueIds: string[];
+      remainingIssues: any[];
+      summary: string;
+    }>('/ai/critique-and-fix-resume', {
       method: 'POST',
       body: JSON.stringify(params),
     });
@@ -415,9 +493,19 @@ export interface ApplicationCreatePayload {
   companyName?: string;
   jobTitle?: string;
   location?: string;
+  country?: string;
   sourceUrl?: string;
+  applyUrl?: string;
+  description?: string;
+  requirements?: string;
   notes?: string;
   resumeVersionId?: string;
+  tailoredResumeData?: Record<string, unknown>;
+  coverLetterText?: string;
+  atsScore?: number;
+  validationReport?: Record<string, unknown>;
+  targetCountry?: string;
+  pageBudget?: string;
   status?: string;
 }
 
@@ -436,9 +524,13 @@ export const applicationsApi = {
     return request<any>(`/applications/${id}`);
   },
 
+  getShared(id: string) {
+    return request<any>(`/applications/shared/${encodeURIComponent(id)}`);
+  },
+
   create(payload: ApplicationCreatePayload | string, notes?: string) {
     const body = typeof payload === 'string' ? { jobId: payload, notes } : payload;
-    return request('/applications', {
+    return request<any>('/applications', {
       method: 'POST',
       body: JSON.stringify(body),
     });
@@ -472,6 +564,82 @@ export const applicationsApi = {
 export const resumesApi = {
   getAll() {
     return request<{ data: any[] }>('/users/resumes');
+  },
+  getTailoredPdfUrl(jobId: string, opts?: { targetCountry?: string; pageBudget?: string; inline?: boolean }) {
+    const params = new URLSearchParams();
+    if (opts?.targetCountry) params.set('targetCountry', opts.targetCountry);
+    if (opts?.pageBudget) params.set('pageBudget', opts.pageBudget);
+    if (opts?.inline) params.set('inline', '1');
+    const qs = params.toString();
+    return `${API_BASE.replace(/\/$/, '')}/resumes/${encodeURIComponent(jobId)}/tailored.pdf${qs ? `?${qs}` : ''}`;
+  },
+  async renderPdf(params: {
+    resumeData: Record<string, any>;
+    targetCountry?: string;
+    pageBudget?: '1-page' | '2-page';
+    fileName?: string;
+    jobId?: string;
+  }): Promise<{ blob: Blob; fileName: string }> {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+    const response = await fetch(`${API_BASE.replace(/\/$/, '')}/resumes/render-pdf`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(params),
+    });
+    if (!response.ok) {
+      throw new Error(`PDF render failed with HTTP ${response.status}`);
+    }
+    const blob = await response.blob();
+    const fallbackName = params.fileName || `${(params.resumeData?.basics?.name || 'Candidate').replace(/[^a-zA-Z0-9]+/g, '_')}_Resume.pdf`;
+    return { blob, fileName: fallbackName.endsWith('.pdf') ? fallbackName : `${fallbackName}.pdf` };
+  },
+  async renderCoverLetterPdf(params: {
+    basics: Record<string, any>;
+    coverLetterText: string;
+    jobTitle?: string;
+    companyName?: string;
+    targetCountry?: string;
+    fileName?: string;
+  }): Promise<{ blob: Blob; fileName: string }> {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+    const response = await fetch(`${API_BASE.replace(/\/$/, '')}/resumes/render-cover-letter-pdf`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(params),
+    });
+    if (!response.ok) {
+      throw new Error(`Cover letter PDF render failed with HTTP ${response.status}`);
+    }
+    const blob = await response.blob();
+    const fallbackName = params.fileName || `${(params.basics?.name || 'Candidate').replace(/[^a-zA-Z0-9]+/g, '_')}_Cover_Letter.pdf`;
+    return { blob, fileName: fallbackName.endsWith('.pdf') ? fallbackName : `${fallbackName}.pdf` };
+  },
+};
+
+export const usersApi = {
+  getOverview() {
+    return request<any>('/users/overview');
+  },
+  getAnalytics() {
+    return request<any>('/users/analytics');
+  },
+  getSavedJobs() {
+    return request<any[]>('/users/saved-jobs');
+  },
+  getProfile() {
+    return request<any>('/users/profile');
+  },
+  updateProfile(data: Record<string, unknown>) {
+    return request<any>('/users/profile', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
   },
 };
 
