@@ -40,20 +40,35 @@ export function sanitizeAtsText(text: string): string {
     .replace(/\\textit\{([^}]*)\}/g, '$1')
     .replace(/\\texttt\{([^}]*)\}/g, '$1');
 
-  // 1c. Repair PDF font/OCR Al -> AI glyph confusion
+  // 1c. Repair PDF font/OCR Al -> AI glyph confusion & spacing typos
   result = result
-    .replace(/\b(Open|Gen|Agentic|Azure|Core)Al\b/g, '$1AI')
+    .replace(/\bC[Il]\s*\/\s*CD\b/gi, 'CI/CD')
+    .replace(/\bLang\s*[- ]?\s*Chain\b/gi, 'LangChain')
+    .replace(/\bLang\s*[- ]?\s*Graph\b/gi, 'LangGraph')
+    .replace(/\bLang\s*[- ]?\s*Smith\b/gi, 'LangSmith')
+    .replace(/\bDeep\s*Learning\s*\.\s*A[Il]\b/gi, 'DeepLearning.AI')
+    .replace(/\.Al(?![a-z])/g, '.AI')
+    .replace(/\bOpen\s*A[Il]\b/g, 'OpenAI')
+    .replace(/([a-z0-9]|\bx)Al(?![a-z])/g, '$1AI')
+    .replace(/\b(?:laC|Iac|IAC|iac)\b/g, 'IaC')
+    .replace(/\bAPl(s?)\b/g, 'API$1')
     .replace(/\bAl\s*\/\s*ML\b/g, 'AI/ML')
     .replace(/\bML\s*\/\s*Al\b/g, 'ML/AI')
+    .replace(/\bAl\s*&\s*ML\b/g, 'AI & ML')
     .replace(
-      /\b(Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure)\s+Al\b/g,
+      /\b(Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure|Safe|Responsible|Agentic|Core|Modern)\s+Al\b/g,
       '$1 AI',
     )
+    .replace(/\b(in|with|for|of|on|via|using|across|to|and|or)\s+Al\b/g, '$1 AI')
     .replace(
-      /\bAl(?=\s+(?:Engineer|Engineering|Platform|Agents?|Systems?|Models?|Search|Workflows?|Driven|Powered|Native|Tools?|Services?|Solutions?)\b)/g,
+      /\bAl(?=\s+(?:Engineer|Engineering|Platform|Leadership|Governance|Guardrails|Safety|Coding|Assistant|Agents?|Systems?|Models?|Search|Workflows?|Driven|Powered|Native|Tools?|Services?|Solutions?)\b)/g,
       'AI',
     )
-    .replace(/\bAl-(native|powered|driven|assisted|first|based)\b/g, 'AI-$1');
+    .replace(/\bAl-(?=[a-z]{2,}\b)/g, 'AI-')
+    .replace(
+      /(^|[|,/:(\s."'\[\-])Al(?=$|[|,/:).\s;"'\]\?!\-'])(?!\s+(?:Gore|Pacino|Capone|Bundy|Roker|Sharpton|Smith|Green|Bell|Cooper)\b)/gm,
+      '$1AI',
+    );
 
   // 2. Normalize non-breaking and special spaces to standard space
   result = result.replace(/[\u00A0\u202F\u2007]/g, ' ');

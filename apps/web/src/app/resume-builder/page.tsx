@@ -43,7 +43,7 @@ function ResumeBuilderInner() {
   const jobUrl = searchParams ? searchParams.get('jobUrl') : null;
 
   useEffect(() => {
-    if (presetParam && ['frontend', 'backend', 'ai', 'fde', 'master'].includes(presetParam)) {
+    if (presetParam && ['frontend', 'backend', 'ai', 'fde', 'fullstack', 'master'].includes(presetParam)) {
       loadPreset(presetParam as any);
     }
   }, [presetParam, loadPreset]);
@@ -96,12 +96,19 @@ function ResumeBuilderInner() {
           desc = sessionStorage.getItem('tempJobDescription') || '';
           reqs = sessionStorage.getItem('tempJobRequirements') || '';
         }
+        sessionStorage.removeItem('tempJobDescription');
+        sessionStorage.removeItem('tempJobRequirements');
+        sessionStorage.removeItem('tempJobTitle');
+        sessionStorage.removeItem('tempJobCompany');
       }
 
       const info = {
         id: '',
         title: jobTitle,
-        company: jobCompany || 'Company',
+        company:
+          jobCompany && !/^(company|target company|unspecified)$/i.test(jobCompany.trim())
+            ? jobCompany.trim()
+            : '',
         description: desc,
         requirements: reqs,
       };
@@ -170,14 +177,19 @@ function ResumeBuilderInner() {
       },
     });
 
-    if (result.jdAnalysis?.jobTitle || result.jdAnalysis?.companyName) {
-      setJobInfo(prev => ({
-        id: prev?.id || 'generated',
-        title: result.jdAnalysis?.jobTitle || prev?.title || data.basics.title.split('|')[0].trim() || 'Role',
-        company: result.jdAnalysis?.companyName || prev?.company || '',
-        description: prev?.description || '',
-        requirements: prev?.requirements || '',
-      }));
+    if (result.jdAnalysis?.jobTitle || result.jdAnalysis?.companyName !== undefined) {
+      const nextRawCo = String(result.jdAnalysis?.companyName || '').trim();
+      const nextCleanCo = /^(company|target company|unspecified)$/i.test(nextRawCo) ? '' : nextRawCo;
+      setJobInfo({
+        id: jobInfo?.id || 'generated',
+        title:
+          String(result.jdAnalysis?.jobTitle || '').trim() ||
+          data.basics.title.split('|')[0].trim() ||
+          'Role',
+        company: nextCleanCo,
+        description: jobInfo?.description || '',
+        requirements: jobInfo?.requirements || '',
+      });
     }
 
     if (options.shareUrl) {
@@ -233,27 +245,39 @@ function ResumeBuilderInner() {
                   <span>Target Job Description</span>
                 </div>
                 <h2 className="text-lg font-bold text-white mt-0.5">
-                  {jobInfo.title} <span className="font-normal text-gray-300">at {jobInfo.company}</span>
+                  {jobInfo.title}
+                  {jobInfo.company ? (
+                    <span className="font-normal text-gray-300"> at {jobInfo.company}</span>
+                  ) : null}
                 </h2>
               </div>
             </div>
-            <button
-              onClick={() => triggerAutoTailor(jobInfo)}
-              disabled={tailoring}
-              className="inline-flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-slate-950 font-bold text-sm rounded-lg shadow-md hover:shadow-lg transition-all transform hover:-translate-y-0.5 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {tailoring ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Tailoring Resume...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4 text-slate-950" />
-                  <span>Auto-Tailor Resume for JD</span>
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setJobInfo(null)}
+                className="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white/90 text-xs font-medium transition-colors"
+              >
+                Clear Target
+              </button>
+              <button
+                onClick={() => triggerAutoTailor(jobInfo)}
+                disabled={tailoring}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-slate-950 font-bold text-sm rounded-lg shadow-md hover:shadow-lg transition-all transform hover:-translate-y-0.5 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {tailoring ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Tailoring Resume...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4 text-slate-950" />
+                    <span>Auto-Tailor Resume for JD</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         )}
 

@@ -10,6 +10,7 @@ import {
   type CoverLetterPdfInput,
 } from '@visapilot/resume';
 import {
+  buildResumePdfFilename,
   getResumeLocaleProfile,
   normalizeTargetCountry,
   type ResumePageBudget,
@@ -51,6 +52,8 @@ export class ResumesService {
     targetCountry?: string;
     pageBudget?: ResumePageBudget;
     fileName?: string;
+    role?: string;
+    companyName?: string;
     jobId?: string;
     engine?: 'auto' | 'chromium' | 'pure';
   }): Promise<TailoredPdfResult> {
@@ -60,11 +63,24 @@ export class ResumesService {
       engine: params.engine,
     });
 
-    const candidatePart = sanitizeFilenamePart(params.resumeData?.basics?.name) || 'Candidate';
-    const baseName = params.fileName
-      ? sanitizeFilenamePart(params.fileName.replace(/\.pdf$/i, ''))
-      : `${candidatePart}_Tailored_${rendered.localeCode}_Resume`;
-    const fileName = `${baseName || 'Tailored_Resume'}.pdf`;
+    const meta = (params.resumeData?.metadata || {}) as Record<string, any>;
+    const resolvedCompany =
+      params.companyName !== undefined
+        ? params.companyName
+        : meta.targetCompany || meta.companyName;
+    const resolvedRole =
+      params.role !== undefined
+        ? params.role
+        : meta.targetRole || params.resumeData?.basics?.title;
+    const derivedFileName = buildResumePdfFilename({
+      candidateName: params.resumeData?.basics?.name || 'Ashish Kumar Singh',
+      role: resolvedRole,
+      company: resolvedCompany,
+    });
+    const fileName = params.fileName
+      ? `${sanitizeFilenamePart(params.fileName.replace(/\.pdf$/i, '').replace(/_Resume$/i, '')) || 'Ashish_Kumar_Singh_Resume'}.pdf`
+      : derivedFileName;
+    const baseName = fileName.replace(/\.pdf$/i, '');
 
     const filePath = this.getDiskPdfPath(params.jobId || baseName);
     try {
@@ -266,21 +282,19 @@ export class ResumesService {
           inferredCountry,
       );
       const locale = getResumeLocaleProfile(targetCountry);
-      const filePart = [
-        sanitizeFilenamePart(resumeData.basics?.name) || 'Candidate',
-        sanitizeFilenamePart(inferredTitle),
-        sanitizeFilenamePart(inferredCompany),
-        locale.code,
-        'Resume',
-      ]
-        .filter(Boolean)
-        .join('_');
+      const dynamicPdfName = buildResumePdfFilename({
+        candidateName: resumeData.basics?.name || 'Ashish Kumar Singh',
+        role: inferredTitle || resumeData.basics?.title,
+        company: inferredCompany,
+      });
 
       return this.renderFromPayload({
         resumeData,
         targetCountry: targetCountry || locale.code,
         pageBudget: options.pageBudget || resumeData?.metadata?.pageBudget,
-        fileName: filePart,
+        fileName: dynamicPdfName,
+        role: inferredTitle,
+        companyName: inferredCompany,
         jobId: cleanId,
       });
     }

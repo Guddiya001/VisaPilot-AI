@@ -6,6 +6,7 @@ import { RESUME_PRESETS, ResumePresetId } from '../types';
 import { resumesApi } from '@/lib/api';
 import {
   RESUME_LOCALE_PROFILES,
+  buildResumePdfFilename,
   getResumeLocaleProfile,
   type SupportedResumeCountry,
   type ResumePageBudget,
@@ -30,8 +31,17 @@ export function Toolbar({ onExportPDF, onAnalyze, previewMode = 'resume', jobInf
       const sanitize = (str: string) => str.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '');
       const candidateName = sanitize(data.basics.name) || 'Candidate';
       const locale = getResumeLocaleProfile(data.metadata?.targetCountry);
-      const roleName = sanitize(jobInfo?.title || data.basics.title.split('|')[0] || 'Resume');
-      const companyName = jobInfo?.company && jobInfo.company.toLowerCase() !== 'company' ? sanitize(jobInfo.company) : '';
+      const cleanCompany =
+        jobInfo?.company && !/^(company|target company|unspecified)$/i.test(jobInfo.company.trim())
+          ? jobInfo.company.trim()
+          : '';
+      const companyName = cleanCompany ? sanitize(cleanCompany) : '';
+
+      const resumeFileName = buildResumePdfFilename({
+        candidateName: data.basics.name || 'Ashish Kumar Singh',
+        role: jobInfo?.title || data.basics.title,
+        company: cleanCompany,
+      });
 
       const isCoverLetter = previewMode === 'cover-letter';
       const { blob, fileName: finalName } = isCoverLetter
@@ -39,7 +49,7 @@ export function Toolbar({ onExportPDF, onAnalyze, previewMode = 'resume', jobInf
             basics: data.basics as unknown as Record<string, any>,
             coverLetterText: (data.coverLetter?.paragraphs || []).join('\n\n'),
             jobTitle: jobInfo?.title || '',
-            companyName: jobInfo?.company || '',
+            companyName: cleanCompany,
             targetCountry: locale.code,
             fileName: [candidateName, companyName, locale.code, 'Cover_Letter.pdf'].filter(Boolean).join('_'),
           })
@@ -47,7 +57,9 @@ export function Toolbar({ onExportPDF, onAnalyze, previewMode = 'resume', jobInf
             resumeData: data as unknown as Record<string, any>,
             targetCountry: locale.code,
             pageBudget: data.metadata?.pageBudget || '2-page',
-            fileName: [candidateName, roleName, companyName, locale.code, 'Resume.pdf'].filter(Boolean).join('_'),
+            fileName: resumeFileName,
+            role: jobInfo?.title || data.basics.title,
+            companyName: cleanCompany,
             jobId: jobInfo?.id || undefined,
           });
 
@@ -97,14 +109,15 @@ export function Toolbar({ onExportPDF, onAnalyze, previewMode = 'resume', jobInf
 
     const blob = new Blob([dataToExport], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
-    const sanitize = (str: string) => str.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-    const candidateName = sanitize(data.basics.name) || 'Ashish_Kumar_Singh';
-    const presetSuffix = activePreset !== 'master' ? `_${activePreset.toUpperCase()}` : '';
-    const roleName = sanitize(jobInfo?.title || data.basics.title.split('|')[0].trim() || 'Software_Engineer');
-    const companyName = jobInfo?.company && jobInfo.company.toLowerCase() !== 'company' ? sanitize(jobInfo.company) : '';
-    const downloadName = companyName
-      ? `${candidateName}_${roleName}${presetSuffix}_${companyName}_Resume.json`
-      : `${candidateName}_${roleName}${presetSuffix}_Resume.json`;
+    const cleanCompany =
+      jobInfo?.company && !/^(company|target company|unspecified)$/i.test(jobInfo.company.trim())
+        ? jobInfo.company.trim()
+        : '';
+    const downloadName = buildResumePdfFilename({
+      candidateName: data.basics.name || 'Ashish Kumar Singh',
+      role: jobInfo?.title || data.basics.title,
+      company: cleanCompany,
+    }).replace(/\.pdf$/i, '.json');
 
     const a = document.createElement('a');
     a.href = url;
@@ -203,7 +216,9 @@ export function Toolbar({ onExportPDF, onAnalyze, previewMode = 'resume', jobInf
                             ? 'bg-purple-600'
                             : p.id === 'fde'
                               ? 'bg-emerald-600'
-                              : 'bg-gray-700'
+                              : p.id === 'fullstack'
+                                ? 'bg-indigo-600'
+                                : 'bg-gray-700'
                       }`}
                   />
                   {p.label}

@@ -921,5 +921,79 @@ Requirements:
       expect(caResult.data!.resumeData.basics.location).toMatch(/Canada Relocation/i);
     });
   });
+
+  describe('10. Full Stack React + Python Strategy F & Conditional Country Header Logic', () => {
+    it('routes ReactJS + Python Full Stack JD to Strategy F, excludes unrequested Java/Go/AI, and checks country before adding relocation', async () => {
+      // Force offline deterministic path so phaseAnalyzeJD parses this actual Full Stack JD instead of the Zalando AI fixture
+      mockAiPkgService.generateChatCompletion = jest.fn().mockRejectedValue(new Error('Offline fallback'));
+
+      const fullStackRemoteJd = `
+        Senior Full Stack Engineer (ReactJS + Python)
+        Location: 100% Remote Worldwide (Work from anywhere via Deel)
+        Requirements:
+        - 5+ years of full-stack software engineering building React.js, Next.js, TypeScript, and Tailwind CSS web applications.
+        - Strong backend engineering in Python, FastAPI, Django, PostgreSQL, Redis, Docker, Kubernetes, and AWS.
+        - Build end-to-end RESTful APIs, frontend components, and automated CI/CD pipelines.
+      `;
+
+      const remoteResult = await aiService.generateFullResume({
+        jobDescription: fullStackRemoteJd,
+        jobTitle: 'Senior Full Stack Engineer',
+        companyName: 'RemoteStack',
+        strategy: 'auto',
+      });
+
+      expect(remoteResult.success).toBe(true);
+      const rData = remoteResult.data!;
+      expect(rData.strategy).toBe('F');
+      expect(rData.resumeData.metadata.targetCountry).toBe('REMOTE');
+      expect(rData.resumeData.basics.location).toBe('Noida, India');
+      expect(rData.resumeData.basics.location).not.toMatch(/Relocation|Germany|Blue Card/i);
+
+      const resumeSerialized = JSON.stringify(rData.resumeData);
+      expect(resumeSerialized).toMatch(/React/i);
+      expect(resumeSerialized).toMatch(/TypeScript/i);
+      expect(resumeSerialized).toMatch(/Python/i);
+      expect(resumeSerialized).toMatch(/FastAPI|Django/i);
+      expect(resumeSerialized).not.toMatch(/\bJava\b|Spring Boot|\bJUnit\b|\bGolang\b|LangGraph|\bMCP\b/i);
+
+      // Verify India role also omits relocation text from header
+      const indiaJd = `
+        Senior Full Stack Engineer (ReactJS + Python)
+        Location: Bengaluru, India (Hybrid)
+        Requirements:
+        - React.js, Next.js, TypeScript, Python, FastAPI, PostgreSQL, Docker, AWS.
+      `;
+      const indiaResult = await aiService.generateFullResume({
+        jobDescription: indiaJd,
+        jobTitle: 'Senior Full Stack Engineer',
+        companyName: 'BengaluruTech',
+        strategy: 'auto',
+      });
+      expect(indiaResult.success).toBe(true);
+      expect(indiaResult.data!.strategy).toBe('F');
+      expect(indiaResult.data!.resumeData.metadata.targetCountry).toBe('IN');
+      expect(indiaResult.data!.resumeData.basics.location).toBe('Noida, India');
+      expect(indiaResult.data!.resumeData.basics.location).not.toMatch(/Relocation|Germany|Blue Card/i);
+
+      // Verify onsite role in Ireland checks destination country first instead of falling back to Germany
+      const irelandJd = `
+        Senior Full Stack Engineer (ReactJS + Python)
+        Location: Dublin, Ireland (Onsite hybrid with relocation assistance and visa sponsorship)
+        Requirements:
+        - React, Next.js, TypeScript, Python, FastAPI, PostgreSQL, Docker, AWS.
+      `;
+      const irelandResult = await aiService.generateFullResume({
+        jobDescription: irelandJd,
+        jobTitle: 'Senior Full Stack Engineer',
+        companyName: 'DublinTech',
+        strategy: 'F',
+      });
+
+      expect(irelandResult.success).toBe(true);
+      expect(irelandResult.data!.resumeData.basics.location).toMatch(/Open to Ireland Relocation/i);
+      expect(irelandResult.data!.resumeData.basics.location).not.toMatch(/Germany|Blue Card/i);
+    });
+  });
 });
 

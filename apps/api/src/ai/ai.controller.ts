@@ -102,20 +102,36 @@ export class AiController {
     return this.aiService.interviewPrep(body.jobDescription, body.companyName);
   }
 
+  @Post('fit-check')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Pre-generation job fit-check gate (eligibility, visa/remote from India, >= 60% stack overlap)' })
+  async fitCheck(
+    @Body()
+    body: {
+      jobDescription: string;
+      jobTitle?: string;
+      companyName?: string;
+      targetCountry?: string;
+      candidateProfile?: Record<string, unknown>;
+    },
+    @CurrentUser('userId') userId?: string,
+  ) {
+    return this.aiService.checkJobFit({ ...body, userId });
+  }
+
   @Post('generate-resume')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Generate a full optimized resume from a job description (10-phase pipeline)' })
+  @ApiOperation({ summary: 'Generate a full optimized resume from a job description (with pre-generation fit-check gate)' })
   async generateResume(
     @Body()
     body: {
       jobDescription: string;
       jobTitle?: string;
       companyName?: string;
-      strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
-      resumeContent?: string;
-      candidateProfile?: Record<string, unknown>;
+      strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto';
       targetCountry?: string;
       pageBudget?: '1-page' | '2-page';
+      forceGenerate?: boolean;
     },
     @CurrentUser('userId') userId?: string,
   ) {
@@ -152,12 +168,13 @@ export class AiController {
       jobDescription: string;
       jobTitle?: string;
       companyName?: string;
-      strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
+      strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto';
       resumeContent?: string;
       maxIterations?: number;
       targetScore?: number;
       targetCountry?: string;
       pageBudget?: '1-page' | '2-page';
+      forceGenerate?: boolean;
     },
     @CurrentUser('userId') userId?: string,
   ) {

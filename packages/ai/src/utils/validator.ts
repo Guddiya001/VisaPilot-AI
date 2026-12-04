@@ -2,6 +2,7 @@ import {
   SKILL_ALIASES,
   applyResumeLocalization,
   normalizeTargetCountry,
+  resolveJdTargetCountry,
   type ResumePageBudget,
   type SupportedResumeCountry,
 } from '@visapilot/shared';
@@ -12,6 +13,16 @@ import {
   sanitizeResumeBullets,
   stripLatexMarkup,
   fixAiOcrArtifacts,
+  isBannedSkillTag,
+  cleanSkillTag,
+  deduplicateSkillTags,
+  cleanGenericSummaryFiller,
+  isNearDuplicateSentence,
+  normalizeDateRangePeriod,
+  detectTruncatedOrInvalidResumeFields,
+  suppressRedundantProjectsForSeniorProfile,
+  applyDomainMirroringAndGovernance,
+  enforceJdStackPurity,
 } from './resume-sanitizer.ts';
 
 export interface MetricClaim {
@@ -23,7 +34,19 @@ export interface MetricClaim {
 }
 
 export interface ValidationDiscrepancy {
-  type: 'METRIC_CONTRADICTION' | 'DATE_INCONSISTENCY' | 'DATE_TRUNCATED' | 'UNGROUNDED_SKILL' | 'MISCATEGORIZED_SKILL' | 'MARKUP_LEAK' | 'OCR_ARTIFACT' | 'LOCALE_MISMATCH';
+  type:
+    | 'METRIC_CONTRADICTION'
+    | 'DATE_INCONSISTENCY'
+    | 'DATE_TRUNCATED'
+    | 'UNGROUNDED_SKILL'
+    | 'MISCATEGORIZED_SKILL'
+    | 'MARKUP_LEAK'
+    | 'OCR_ARTIFACT'
+    | 'LOCALE_MISMATCH'
+    | 'ADJECTIVE_IN_SKILLS'
+    | 'DUPLICATE_SKILL'
+    | 'DUPLICATE_BULLET'
+    | 'DUPLICATE_ACHIEVEMENT_METRIC';
   severity: 'CRITICAL' | 'MAJOR' | 'MINOR';
   section: string;
   message: string;
@@ -104,8 +127,55 @@ const SKILL_CATEGORY_RULES: Array<{ category: string; pattern: RegExp }> = [
 
 const LATEX_LEAK_REGEX = /\$(?!\d)([^\$\n]{1,64}?)\$|\$\$[^\n]+?\$\$|\\(?:textbf|textit|texttt|emph|href|times|geq?|leq?|approx)\b/;
 const AI_OCR_ARTIFACT_REGEX =
-  /\b(?:Open|Gen|Agentic|Azure|Core)Al\b|\bAl\s*\/\s*ML\b|\bML\s*\/\s*Al\b|\b(?:Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure)\s+Al\b|\bAl\s+(?:Engineer|Engineering|Platform|Agents?|Systems?|Models?|Search|Workflows?|Tools?|Services?|Solutions?)\b|\bAl-(?:native|powered|driven|assisted|first|based)\b|(^|[|,/:(\s])Al(?=[|,/:)\s]|$)(?!\s+(?:Gore|Pacino|Capone|Bundy|Roker|Sharpton)\b)/m;
+  /\bCl\s*\/\s*CD\b|\bDeep\s*Learning\s*\.\s*Al\b|\.Al(?![a-z])|\bOpen\s*Al\b|([a-z0-9]|\bx)Al(?![a-z])|\b(?:laC|Iac|IAC)\b|\bAPl(s?)\b|\bLang\s+(?:Graph|Chain|Smith)\b|\bAl\s*\/\s*ML\b|\bML\s*\/\s*Al\b|\b(?:Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure|Safe|Responsible|Agentic|Core|Modern)\s+Al\b|\bAl\s+(?:Engineer|Engineering|Platform|Leadership|Governance|Guardrails|Safety|Coding|Assistant|Agents?|Systems?|Models?|Search|Workflows?|Tools?|Services?|Solutions?)\b|\bAl-(?=[a-z]{2,}\b)|(^|[|,/:(\s."'\[\-])Al(?=$|[|,/:).\s;"'\]\?!\-'])(?!\s+(?:Gore|Pacino|Capone|Bundy|Roker|Sharpton|Smith|Green|Bell|Cooper)\b)/m;
 const CORRUPT_CONTROL_REGEX = /[\uFFFD\u200B-\u200F\uFEFF\x00-\x08\x0B\x0C\x0E-\x1F]/;
+
+function hasBrokenAcronymCasing(value: string): boolean {
+  const withoutUrls = (value || '').replace(/(?:https?:\/\/\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,})/gi, ' ');
+  if (/\b(?:ci\s*\/\s*cd|cicd|cl\s*\/\s*cd)\b/i.test(withoutUrls) && !/\bCI\/CD\b/.test(withoutUrls)) {
+    return true;
+  }
+  if (/\b(?:laC|iac)\b/.test(withoutUrls) || /\bLang\s+(?:Graph|Chain|Smith)\b/i.test(withoutUrls)) {
+    return true;
+  }
+  const lcMatches = withoutUrls.match(/\b(?:langchain|langgraph)\b/gi) || [];
+  return lcMatches.some((m) => m !== 'LangChain' && m !== 'LangGraph');
+}
+
+function extractNumericClauses(text: string): string[] {
+  const words = (text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9+%.-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const clauses: string[] = [];
+  for (let i = 0; i <= words.length - 5; i++) {
+    const windowWords = words.slice(i, i + 5);
+    if (windowWords.some((w) => /\d/.test(w))) {
+      clauses.push(windowWords.join(' '));
+    }
+  }
+  return clauses;
+}
+
+function sharesNumericMetricToken(a: string, b: string): boolean {
+  const numsA = new Set((a.toLowerCase().match(/\d+(?:\.\d+)?\s*(?:%|[kKmMbB]\+?)/g) || []).map((s) => s.replace(/\s+/g, '')));
+  if (numsA.size === 0) return false;
+  const numsB = (b.toLowerCase().match(/\d+(?:\.\d+)?\s*(?:%|[kKmMbB]\+?)/g) || []).map((s) => s.replace(/\s+/g, ''));
+  return numsB.some((n) => numsA.has(n));
+}
+
+function isVerbatimMetricRepetition(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (sharesNumericMetricToken(a, b) && isNearDuplicateSentence(a, b, 0.68)) {
+    return true;
+  }
+  const clausesA = new Set(extractNumericClauses(a));
+  if (clausesA.size === 0) return false;
+  const clausesB = extractNumericClauses(b);
+  return clausesB.some((c) => clausesA.has(c));
+}
 
 const VOLUME_CLAIM_REGEX =
   /\b(\d+(?:\.\d+)?)\s*([KkMmBb])\+?[\s-]+(?:(daily|monthly|annual|yearly)\s+)?(requests?|reqs?|events?|transactions?|api\s+calls?)(?:\s*(?:\/|per)\s*(day|daily|mo|month|monthly|sec|second|min|minute|hr|hour|yr|year))?\b|\b(\d+(?:\.\d+)?)\s*([KkMmBb])\+?\s+(requests?|reqs?|events?|transactions?)\s*(?:\/|per)\s*(day|month|sec|hour|year)\b/gi;
@@ -441,6 +511,16 @@ function findDatePeriodProblems(period: string): string | null {
   const trimmed = (period || '').trim();
   if (!trimmed) return null;
 
+  // Detect missing separator between consecutive dates e.g. "Jul 2022 Oct 2023"
+  if (
+    /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|Present|Current|Now)\b/i.test(
+      trimmed,
+    ) ||
+    /\b(?:19|20)\d{2}\s+(?:19|20)\d{2}\b/.test(trimmed)
+  ) {
+    return `Missing separator in date range "${trimmed}"`;
+  }
+
   // Detect truncated end token such as "Jul 2022 - Oct" without a year
   if (/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4}\s*[-–—]\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*$/i.test(trimmed)) {
     return `Truncated end date missing year in "${trimmed}"`;
@@ -486,8 +566,8 @@ export function auditResumePreRender(
         found: item.value.slice(0, 80),
       });
     }
-    if (AI_OCR_ARTIFACT_REGEX.test(item.value)) {
-      const msg = `Possible "Al" instead of "AI" artifact in ${item.section}: "${item.value.slice(0, 80)}"`;
+    if (AI_OCR_ARTIFACT_REGEX.test(item.value) || hasBrokenAcronymCasing(item.value)) {
+      const msg = `Acronym casing or "Al" -> "AI" OCR artifact in ${item.section}: "${item.value.slice(0, 80)}"`;
       sanitizationIssues.push(msg);
       discrepancies.push({
         type: 'OCR_ARTIFACT',
@@ -507,6 +587,16 @@ export function auditResumePreRender(
         message: msg,
       });
     }
+  }
+
+  for (const truncMsg of detectTruncatedOrInvalidResumeFields(resumeData)) {
+    sanitizationIssues.push(truncMsg);
+    discrepancies.push({
+      type: 'ADJECTIVE_IN_SKILLS',
+      severity: 'MINOR',
+      section: 'skillsFlat',
+      message: truncMsg,
+    });
   }
 
   // 2. Metric & Date Consistency Check
@@ -642,15 +732,44 @@ export function auditResumePreRender(
     });
   }
 
-  // 3. Skill-to-Bullet Grounding & Categorization
+  // 3. Skill-to-Bullet Grounding, Banned Adjectives, Deduplication & Categorization
   const evidenceCorpus = buildEvidenceCorpus(resumeData);
   const parsedLines = extractParsedSkillLines(resumeData);
   const ungroundedSkills: string[] = [];
   const miscategorizedSkills: Array<{ skill: string; fromCategory: string; toCategory: string }> = [];
+  const seenSkillKeys = new Set<string>();
 
   for (const line of parsedLines) {
     for (const rawSkill of line.items) {
-      const { kept, prunedSubTokens } = pruneCompoundSkillEntry(rawSkill, evidenceCorpus);
+      const cleanRaw = sanitizeHumanResumeText(rawSkill);
+      if (!cleanRaw) continue;
+
+      const tagCleaned = cleanSkillTag(cleanRaw);
+      if (isBannedSkillTag(cleanRaw) || !tagCleaned || tagCleaned !== cleanRaw) {
+        discrepancies.push({
+          type: 'ADJECTIVE_IN_SKILLS',
+          severity: 'MAJOR',
+          section: 'skillsFlat',
+          message: `Non-technical adjective or soft noun "${rawSkill}" is forbidden in technical skill lists.`,
+          found: rawSkill,
+        });
+        if (!tagCleaned) continue;
+      }
+
+      const normKey = tagCleaned.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (seenSkillKeys.has(normKey)) {
+        discrepancies.push({
+          type: 'DUPLICATE_SKILL',
+          severity: 'MAJOR',
+          section: 'skillsFlat',
+          message: `Duplicate skill tag (case-insensitive) "${rawSkill}" in skill list.`,
+          found: rawSkill,
+        });
+      } else {
+        seenSkillKeys.add(normKey);
+      }
+
+      const { kept, prunedSubTokens } = pruneCompoundSkillEntry(tagCleaned, evidenceCorpus);
       if (!kept) {
         ungroundedSkills.push(rawSkill);
         discrepancies.push({
@@ -673,7 +792,7 @@ export function auditResumePreRender(
         }
       }
 
-      const expectedCat = classifySkillCategory(rawSkill, line.category);
+      const expectedCat = classifySkillCategory(tagCleaned, line.category);
       if (categoriesConflict(line.category, expectedCat)) {
         miscategorizedSkills.push({
           skill: rawSkill,
@@ -690,6 +809,109 @@ export function auditResumePreRender(
         });
       }
     }
+  }
+
+  // Also check projects[].technologies for banned adjectives or duplicates
+  if (Array.isArray(resumeData?.projects)) {
+    resumeData.projects.forEach((p: any, idx: number) => {
+      if (typeof p?.technologies !== 'string' || !p.technologies.trim()) return;
+      const techItems = splitSkillsOutsideParens(p.technologies);
+      const seenProjTech = new Set<string>();
+      for (const item of techItems) {
+        const cleanItem = sanitizeHumanResumeText(item);
+        const tagCleaned = cleanSkillTag(cleanItem);
+        if (isBannedSkillTag(cleanItem) || !tagCleaned || tagCleaned !== cleanItem) {
+          discrepancies.push({
+            type: 'ADJECTIVE_IN_SKILLS',
+            severity: 'MAJOR',
+            section: `projects[${idx}].technologies`,
+            message: `Non-technical adjective or soft noun "${item}" in project technologies.`,
+            found: item,
+          });
+          if (!tagCleaned) continue;
+        }
+        const key = tagCleaned.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (seenProjTech.has(key)) {
+          discrepancies.push({
+            type: 'DUPLICATE_SKILL',
+            severity: 'MINOR',
+            section: `projects[${idx}].technologies`,
+            message: `Duplicate project technology "${item}".`,
+            found: item,
+          });
+        } else {
+          seenProjTech.add(key);
+        }
+      }
+    });
+  }
+
+  // 4. Duplicate Bullet & Cross-Section Achievement Metric Repetition Check
+  const expBulletsAll: string[] = [];
+  if (Array.isArray(resumeData?.experience)) {
+    resumeData.experience.forEach((exp: any, i: number) => {
+      const bullets: string[] = Array.isArray(exp?.bullets) ? exp.bullets.map(String) : [];
+      bullets.forEach((b, j) => {
+        if (expBulletsAll.some((prev) => isNearDuplicateSentence(prev, b, 0.8))) {
+          discrepancies.push({
+            type: 'DUPLICATE_BULLET',
+            severity: 'MAJOR',
+            section: `experience[${i}].bullets[${j}]`,
+            message: `Duplicate or near-identical bullet in experience[${i}].bullets[${j}].`,
+            found: b.slice(0, 90),
+          });
+        } else {
+          expBulletsAll.push(b);
+        }
+      });
+    });
+  }
+
+  const projectDescriptions: string[] = Array.isArray(resumeData?.projects)
+    ? resumeData.projects.map((p: any) => String(p?.description || ''))
+    : [];
+  projectDescriptions.forEach((desc, i) => {
+    if (desc && expBulletsAll.some((b) => isVerbatimMetricRepetition(b, desc))) {
+      discrepancies.push({
+        type: 'DUPLICATE_ACHIEVEMENT_METRIC',
+        severity: 'MAJOR',
+        section: `projects[${i}].description`,
+        message: `Project projects[${i}] repeats an achievement metric verbatim from Work Experience.`,
+        found: desc.slice(0, 90),
+      });
+    }
+  });
+
+  if (Array.isArray(resumeData?.achievements)) {
+    const seenAchievements: string[] = [];
+    resumeData.achievements.forEach((rawAch: any, i: number) => {
+      const ach = String(rawAch || '').trim();
+      if (!ach) return;
+      if (seenAchievements.some((prev) => isNearDuplicateSentence(prev, ach, 0.72))) {
+        discrepancies.push({
+          type: 'DUPLICATE_BULLET',
+          severity: 'MAJOR',
+          section: `achievements[${i}]`,
+          message: `Duplicate achievement in achievements[${i}].`,
+          found: ach.slice(0, 90),
+        });
+      } else {
+        seenAchievements.push(ach);
+      }
+
+      if (
+        expBulletsAll.some((b) => isVerbatimMetricRepetition(b, ach)) ||
+        projectDescriptions.some((d) => isVerbatimMetricRepetition(d, ach))
+      ) {
+        discrepancies.push({
+          type: 'DUPLICATE_ACHIEVEMENT_METRIC',
+          severity: 'MAJOR',
+          section: `achievements[${i}]`,
+          message: `Achievement achievements[${i}] repeats an achievement metric verbatim from Experience or Projects.`,
+          found: ach.slice(0, 90),
+        });
+      }
+    });
   }
 
   // Optional Locale Check when targetCountry explicitly provided
@@ -741,18 +963,20 @@ export async function validateAndReconcileResume(params: {
     targetCountry: params.targetCountry,
   });
 
-  const working: Record<string, any> = JSON.parse(JSON.stringify(params.resumeData || {}));
+  let working: Record<string, any> = JSON.parse(JSON.stringify(params.resumeData || {}));
   const fixesApplied: string[] = [];
   const reconciledMetrics: Array<{ section: string; before: string; after: string }> = [];
   const prunedSkills: string[] = [];
   const relocatedSkills: Array<{ skill: string; fromCategory: string; toCategory: string }> = [];
 
-  // ─── STEP 1: Sanitize all string fields (LaTeX, Al -> AI, clean UTF-8) ───
+  // ─── STEP 1: Sanitize all string fields (LaTeX, Al -> AI, clean UTF-8, strip filler) ───
   if (working.basics) {
     for (const key of ['name', 'title', 'location', 'summary', 'openTo']) {
       if (typeof working.basics[key] === 'string' && working.basics[key]) {
         const before = working.basics[key];
-        const after = sanitizeHumanResumeText(stripLatexMarkup(fixAiOcrArtifacts(before)));
+        const baseSanitized = sanitizeHumanResumeText(stripLatexMarkup(fixAiOcrArtifacts(before)));
+        const after =
+          key === 'summary' ? cleanGenericSummaryFiller(baseSanitized, 2) : baseSanitized;
         working.basics[key] = after;
         if (before !== after) {
           fixesApplied.push(`Sanitized basics.${key}`);
@@ -763,7 +987,7 @@ export async function validateAndReconcileResume(params: {
 
   if (Array.isArray(working.experience)) {
     working.experience = working.experience.map((exp: any, i: number) => {
-      const nextPeriod = sanitizeHumanResumeText(String(exp?.period || '')).replace(/[–—]/g, '-');
+      const nextPeriod = normalizeDateRangePeriod(String(exp?.period || ''), 'hyphen');
       const nextBullets = Array.isArray(exp?.bullets)
         ? sanitizeResumeBullets(exp.bullets.map(String))
         : [];
@@ -785,14 +1009,31 @@ export async function validateAndReconcileResume(params: {
   }
 
   if (Array.isArray(working.projects)) {
-    working.projects = working.projects.map((p: any) => ({
-      ...p,
-      name: sanitizeHumanResumeText(String(p?.name || '')),
-      description: sanitizeHumanResumeText(String(p?.description || '')),
-      ...(p?.technologies
-        ? { technologies: sanitizeHumanResumeText(String(p.technologies)) }
-        : {}),
-    }));
+    const cleanedProjects = working.projects.map((p: any) => {
+      const cleanTechs = p?.technologies
+        ? deduplicateSkillTags(splitSkillsOutsideParens(sanitizeHumanResumeText(String(p.technologies))))
+        : [];
+      return {
+        ...p,
+        name: sanitizeHumanResumeText(String(p?.name || '')),
+        description: sanitizeHumanResumeText(String(p?.description || '')),
+        ...(cleanTechs.length > 0 ? { technologies: cleanTechs.join(', ') } : {}),
+      };
+    });
+    const seniorYears =
+      Number(params.candidateProfile?.totalExperienceYears) ||
+      (Array.isArray(working.experience) && working.experience.length >= 3 ? 10 : 0);
+    const filteredProjects = suppressRedundantProjectsForSeniorProfile(
+      cleanedProjects,
+      Array.isArray(working.experience) ? working.experience : [],
+      seniorYears,
+    );
+    if (filteredProjects.length < cleanedProjects.length) {
+      fixesApplied.push(
+        `Suppressed ${cleanedProjects.length - filteredProjects.length} redundant work-overlapping project(s) for senior profile`,
+      );
+    }
+    working.projects = filteredProjects;
   }
 
   if (Array.isArray(working.education)) {
@@ -802,7 +1043,7 @@ export async function validateAndReconcileResume(params: {
       school: sanitizeHumanResumeText(String(e?.school || '')),
       ...(e?.location ? { location: sanitizeHumanResumeText(String(e.location)) } : {}),
       ...(e?.year
-        ? { year: sanitizeHumanResumeText(String(e.year)).replace(/[–—]/g, '-') }
+        ? { year: normalizeDateRangePeriod(String(e.year), 'hyphen') }
         : {}),
     }));
   }
@@ -915,17 +1156,107 @@ export async function validateAndReconcileResume(params: {
     );
   }
 
-  // ─── STEP 4: Skill-to-Bullet Grounding & Proper Categorization ───
+  // ─── STEP 3B: Cross-Section Bullet & Verbatim Metric Deduplication ───
+  const seenExpBullets: string[] = [];
+  if (Array.isArray(working.experience)) {
+    working.experience = working.experience.map((exp: any, i: number) => {
+      const bullets: string[] = Array.isArray(exp.bullets) ? exp.bullets : [];
+      const deduped: string[] = [];
+      for (const b of bullets) {
+        if (seenExpBullets.some((prev) => isNearDuplicateSentence(prev, b, 0.8))) {
+          fixesApplied.push(`Removed duplicate experience bullet in experience[${i}]`);
+          continue;
+        }
+        seenExpBullets.push(b);
+        deduped.push(b);
+      }
+      return { ...exp, bullets: deduped };
+    });
+  }
+
+  // Deduplicate verbatim metric repetition in project descriptions vs experience bullets
+  if (Array.isArray(working.projects) && seenExpBullets.length > 0) {
+    working.projects = working.projects.map((p: any, i: number) => {
+      const desc = String(p?.description || '').trim();
+      if (!desc || !seenExpBullets.some((b) => isVerbatimMetricRepetition(b, desc))) {
+        return p;
+      }
+      const sentences = desc.split(/(?<=[.!?])\s+/).filter(Boolean);
+      if (sentences.length > 1) {
+        const nonDupSentences = sentences.filter((s) => !seenExpBullets.some((b) => isVerbatimMetricRepetition(b, s)));
+        if (nonDupSentences.length > 0) {
+          const updated = nonDupSentences.join(' ').trim();
+          fixesApplied.push(`Removed verbatim repeated metric sentence from projects[${i}].description`);
+          return { ...p, description: updated };
+        }
+      }
+      // Trim redundant clause (with or without comma) when metric clause was already stated in Experience
+      const segments = desc.split(
+        /(?:\s*[,;—–-]\s+|\s+)(?=(?:handling|achieving|delivering|reducing|cutting|lowering|processing|serving)\s+\d|(?:with|delivering)\s+(?:a\s+)?\d)/i,
+      );
+      if (segments.length > 1 && !seenExpBullets.some((b) => isVerbatimMetricRepetition(b, segments[0]))) {
+        const trimmed = segments[0].replace(/[.,;\s]+$/, '') + '.';
+        fixesApplied.push(`Trimmed verbatim repeated metric clause from projects[${i}].description`);
+        return { ...p, description: trimmed };
+      }
+      // Last-resort sentence-level fallback when whole project repeats an experience metric verbatim
+      const clauseStripped = desc
+        .replace(/\s*,?\s*\b(?:handling|achieving|delivering|reducing|cutting|lowering|processing|serving|with)\b[^.;]*\d[^.;]*/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/[.,;\s]+$/, '')
+        .trim();
+      if (clauseStripped && !seenExpBullets.some((b) => isVerbatimMetricRepetition(b, clauseStripped))) {
+        fixesApplied.push(`Removed verbatim repeated metric clause from projects[${i}].description`);
+        return { ...p, description: `${clauseStripped}.` };
+      }
+      return p;
+    });
+  }
+
+  // Deduplicate achievements internally and remove verbatim repetitions of Experience / Projects
+  const projDescCorpus = Array.isArray(working.projects)
+    ? working.projects.map((p: any) => String(p?.description || ''))
+    : [];
+  if (Array.isArray(working.achievements)) {
+    const keptAchievements: string[] = [];
+    for (const rawAch of working.achievements) {
+      const ach = String(rawAch || '').trim();
+      if (!ach) continue;
+      if (keptAchievements.some((prev) => isNearDuplicateSentence(prev, ach, 0.72))) {
+        fixesApplied.push(`Removed duplicate achievement: "${ach.slice(0, 60)}"`);
+        continue;
+      }
+      if (
+        seenExpBullets.some((b) => isVerbatimMetricRepetition(b, ach)) ||
+        projDescCorpus.some((d: string) => isVerbatimMetricRepetition(d, ach))
+      ) {
+        fixesApplied.push(`Removed achievement repeating Experience/Project metric verbatim: "${ach.slice(0, 60)}"`);
+        continue;
+      }
+      keptAchievements.push(ach);
+    }
+    working.achievements = keptAchievements;
+  }
+
+  if (params.jobDescription) {
+    const purified = enforceJdStackPurity(working, params.jobDescription);
+    if (purified !== working) {
+      working = purified;
+      fixesApplied.push('Removed unrequested programming languages/frameworks not present in the target JD');
+    }
+  }
+
+  // ─── STEP 4: Skill-to-Bullet Grounding, Banned Adjective Strip, Dedup & Categorization ───
   const evidenceCorpus = buildEvidenceCorpus(working);
   const parsedLines = extractParsedSkillLines(working);
 
-  if (parsedLines.length > 0 && evidenceCorpus.trim().length > 0) {
+  if (parsedLines.length > 0) {
     const categoryBuckets = new Map<string, string[]>();
     const seenNormalizedSkills = new Set<string>();
 
     const addToBucket = (category: string, item: string) => {
       const norm = item.toLowerCase().replace(/\s+/g, ' ').trim();
-      if (seenNormalizedSkills.has(norm)) return;
+      if (!norm || seenNormalizedSkills.has(norm)) return;
       seenNormalizedSkills.add(norm);
       const list = categoryBuckets.get(category) || [];
       list.push(item);
@@ -955,30 +1286,43 @@ export async function validateAndReconcileResume(params: {
     for (const line of parsedLines) {
       const lineCatClean = sanitizeHumanResumeText(line.category);
       for (const rawSkill of line.items) {
-        const cleanSkill = sanitizeHumanResumeText(rawSkill);
-        if (!cleanSkill) continue;
+        const sanitizedRaw = sanitizeHumanResumeText(rawSkill);
+        if (!sanitizedRaw) continue;
 
-        const { kept, prunedSubTokens } = pruneCompoundSkillEntry(cleanSkill, evidenceCorpus);
-        for (const p of prunedSubTokens) {
-          prunedSkills.push(p);
-          fixesApplied.push(`Pruned ungrounded skill "${p}" (not evidenced in experience/projects)`);
+        const cleanSkill = cleanSkillTag(sanitizedRaw);
+        if (!cleanSkill || isBannedSkillTag(sanitizedRaw)) {
+          fixesApplied.push(`Removed banned adjective/soft noun "${rawSkill}" from skill list`);
+          continue;
         }
-        if (!kept) continue;
+        if (cleanSkill !== sanitizedRaw) {
+          fixesApplied.push(`Stripped non-technical modifier from "${rawSkill}" -> "${cleanSkill}"`);
+        }
 
-        const targetCat = classifySkillCategory(kept, lineCatClean);
+        let tokenToPlace = cleanSkill;
+        if (evidenceCorpus.trim().length > 0) {
+          const { kept, prunedSubTokens } = pruneCompoundSkillEntry(cleanSkill, evidenceCorpus);
+          for (const p of prunedSubTokens) {
+            prunedSkills.push(p);
+            fixesApplied.push(`Pruned ungrounded skill "${p}" (not evidenced in experience/projects)`);
+          }
+          if (!kept) continue;
+          tokenToPlace = kept;
+        }
+
+        const targetCat = classifySkillCategory(tokenToPlace, lineCatClean);
         const resolvedCat = categoriesConflict(lineCatClean, targetCat)
           ? findCompatibleExistingCategory(targetCat)
           : lineCatClean;
         const destCat = resolvedCat;
         if (destCat !== lineCatClean) {
           relocatedSkills.push({
-            skill: kept,
+            skill: tokenToPlace,
             fromCategory: lineCatClean,
             toCategory: destCat,
           });
-          fixesApplied.push(`Relocated "${kept}" from "${lineCatClean}" to "${destCat}"`);
+          fixesApplied.push(`Relocated "${tokenToPlace}" from "${lineCatClean}" to "${destCat}"`);
         }
-        addToBucket(destCat, kept);
+        addToBucket(destCat, tokenToPlace);
       }
     }
 
@@ -989,23 +1333,29 @@ export async function validateAndReconcileResume(params: {
     ];
 
     working.skillsFlat = orderedCategories
-      .map((cat) => `${cat}: ${(categoryBuckets.get(cat) || []).join(', ')}`)
+      .map((cat) => `${cat}: ${deduplicateSkillTags(categoryBuckets.get(cat) || []).join(', ')}`)
       .filter((line) => !line.endsWith(': '));
   }
 
-  // ─── STEP 5: Apply Country Localization & Page Budget if provided or in metadata ───
+  // ─── STEP 5: Apply Domain Mirroring, Governance Alignment & Conditional Country Localization ───
+  const alignedWorking = params.jobDescription
+    ? applyDomainMirroringAndGovernance(working, params.jobDescription)
+    : working;
+
   const resolvedCountry =
     normalizeTargetCountry(params.targetCountry) ||
-    normalizeTargetCountry(working?.metadata?.targetCountry) ||
-    normalizeTargetCountry(params.jobDescription);
+    (params.jobDescription
+      ? resolveJdTargetCountry(undefined, params.jobDescription, alignedWorking?.metadata?.targetCountry || 'REMOTE')
+      : undefined) ||
+    normalizeTargetCountry(alignedWorking?.metadata?.targetCountry);
 
-  const finalized = resolvedCountry || params.pageBudget
-    ? applyResumeLocalization(working, {
-        targetCountry: resolvedCountry,
+  const finalized = resolvedCountry || params.pageBudget || params.targetCountry
+    ? applyResumeLocalization(alignedWorking, {
+        targetCountry: params.targetCountry || (resolvedCountry === 'REMOTE' ? undefined : resolvedCountry),
         pageBudget: params.pageBudget,
         jdText: params.jobDescription,
       })
-    : working;
+    : alignedWorking;
 
   // ─── STEP 6: Optional LLM-as-a-Judge Consistency Audit ───
   let usedLLMJudge = false;

@@ -1,5 +1,11 @@
 import type { IAgent, AgentOutput, ResumePageBudget } from '@visapilot/shared';
-import { AgentType, formatLocalizedHeaderLocation, normalizeTargetCountry } from '@visapilot/shared';
+import {
+  AgentType,
+  formatLocalizedHeaderLocation,
+  normalizeTargetCountry,
+  resolveJdTargetCountry,
+  resolveVerifiedRelocationCountryName,
+} from '@visapilot/shared';
 import { ollamaClient } from '../ollama/client.ts';
 import type { AgentContext } from '../types.ts';
 import { extractAndParseJson } from '../utils/json-parser.ts';
@@ -90,9 +96,8 @@ function normalizePassiveOpener(bullet: string): string {
   return bullet;
 }
 
-function inferRelocationTarget(jd: string): string {
-  const locMatch = jd.match(/\b(Berlin|Munich|Amsterdam|London|Dublin|Sydney|Melbourne|Toronto|Vancouver|Singapore|Stockholm|Zurich|Germany|United Kingdom|Netherlands|Australia|Canada|Ireland|Singapore|Sweden)\b/i);
-  return locMatch ? locMatch[1] : 'Target Hub';
+function inferRelocationTarget(jd: string, explicitTargetCountry?: string | null): string | null {
+  return resolveVerifiedRelocationCountryName(explicitTargetCountry, jd);
 }
 
 /**
@@ -198,13 +203,31 @@ export class ResumeRemediationAgent implements IAgent {
           .filter(Boolean);
       }
 
-      // 2. Fix HR missing relocation signal deterministically
+      // 2. Fix HR missing relocation signal deterministically (only for verified non-India, non-remote countries)
       const relocIssue = issueByCategory('MISSING_RELOCATION_SIGNAL');
       if ((relocIssue || params.targetCountry) && workingData.basics) {
         const prevLoc = sanitizeHumanResumeText(String(workingData.basics.location || ''));
-        const resolvedCty = normalizeTargetCountry(params.targetCountry) || normalizeTargetCountry(params.jobDescription || '');
-        if (resolvedCty) {
-          const nextLoc = formatLocalizedHeaderLocation(prevLoc, resolvedCty);
+        const resolvedCty = resolveJdTargetCountry(params.targetCountry, params.jobDescription || '', 'REMOTE');
+        const verifiedCountry =
+          resolvedCty === 'REMOTE'
+            ? resolveVerifiedRelocationCountryName(params.targetCountry, params.jobDescription || '')
+            : null;
+        if (resolvedCty === 'IN' || (resolvedCty === 'REMOTE' && !verifiedCountry)) {
+          const cleanLoc = formatLocalizedHeaderLocation(prevLoc, resolvedCty, params.jobDescription || '');
+          if (cleanLoc !== prevLoc) {
+            workingData.basics.location = cleanLoc;
+            recordChange({
+              issueId: relocIssue?.id || 'LOCALE-HEADER',
+              persona: 'HR',
+              section: 'basics.location',
+              before: prevLoc || '(missing)',
+              after: cleanLoc,
+              resolutionNote: 'Suppressed foreign relocation badge for India/Remote role.',
+              appliedDeterministically: true,
+            });
+          }
+        } else if (resolvedCty !== 'REMOTE') {
+          const nextLoc = formatLocalizedHeaderLocation(prevLoc, resolvedCty, params.jobDescription || '');
           if (nextLoc !== prevLoc) {
             workingData.basics.location = nextLoc;
             recordChange({
@@ -217,9 +240,8 @@ export class ResumeRemediationAgent implements IAgent {
               appliedDeterministically: true,
             });
           }
-        } else if (relocIssue && !/\b(relocat|visa sponsorship|work permit|authorized)\b/i.test(prevLoc)) {
-          const hub = inferRelocationTarget(params.jobDescription || '');
-          const nextLoc = `${prevLoc ? `${prevLoc} | ` : ''}Open to Relocation to ${hub} | Visa Sponsorship Required`;
+        } else if (verifiedCountry && relocIssue && !/\b(relocat|visa sponsorship|work permit|authorized)\b/i.test(prevLoc)) {
+          const nextLoc = formatLocalizedHeaderLocation(prevLoc, verifiedCountry, params.jobDescription || '');
           workingData.basics.location = nextLoc;
           recordChange({
             issueId: relocIssue.id,
@@ -227,7 +249,7 @@ export class ResumeRemediationAgent implements IAgent {
             section: 'basics.location',
             before: prevLoc || '(missing)',
             after: nextLoc,
-            resolutionNote: 'Added explicit relocation and visa sponsorship readiness in header location.',
+            resolutionNote: `Added explicit relocation to verified country (${verifiedCountry}) in header location.`,
             appliedDeterministically: true,
           });
         }
@@ -275,11 +297,11 @@ export class ResumeRemediationAgent implements IAgent {
     });
     workingText = normalizedTextLines.join('\n');
 
-    // Also prepend relocation note cleanly to raw text when HR relocation issue exists and no workingData
+    // Also prepend relocation note cleanly to raw text when HR relocation issue exists and country is verified non-India/non-remote
     if (!workingData && issueByCategory('MISSING_RELOCATION_SIGNAL')) {
-      const hub = inferRelocationTarget(params.jobDescription || '');
-      const relocLine = `Open to Relocation to ${hub} | Visa Sponsorship Required`;
-      if (!workingText.toLowerCase().includes('relocation')) {
+      const hub = inferRelocationTarget(params.jobDescription || '', params.targetCountry);
+      if (hub && !workingText.toLowerCase().includes('relocation')) {
+        const relocLine = `Open to ${hub} Relocation | Visa Sponsorship Required`;
         workingText = `${relocLine}\n${workingText}`;
         recordChange({
           issueId: issueByCategory('MISSING_RELOCATION_SIGNAL')!.id,
@@ -287,7 +309,7 @@ export class ResumeRemediationAgent implements IAgent {
           section: 'header',
           before: '(missing relocation signal)',
           after: relocLine,
-          resolutionNote: 'Added explicit relocation and sponsorship availability to header.',
+          resolutionNote: `Added explicit relocation and sponsorship availability for ${hub} to header.`,
           appliedDeterministically: true,
         });
       }

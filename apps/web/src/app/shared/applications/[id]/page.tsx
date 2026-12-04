@@ -26,10 +26,16 @@ import {
   type SharedApplicationSnapshot,
 } from '@/lib/sharedApplication';
 import {
+  fixAiOcrArtifacts,
   getResumeLocaleProfile,
   getPageBudgetProfile,
+  normalizeDateRangePeriod,
+  sanitizeHumanResumeText,
 } from '@/app/resume-builder/locales/resume_locales';
 import '@/app/resume-builder/resume.css';
+
+const cleanText = (v?: string | null) =>
+  v ? sanitizeHumanResumeText(fixAiOcrArtifacts(String(v))) : '';
 
 export default function SharedApplicationPage() {
   const params = useParams();
@@ -386,19 +392,19 @@ export default function SharedApplicationPage() {
             >
               <div className="rp-page">
                 <header className="rp-header">
-                  <h1 className="rp-name">{basics.name}</h1>
-                  {basics.title && <p className="rp-subtitle">{basics.title}</p>}
+                  <h1 className="rp-name">{cleanText(basics.name)}</h1>
+                  {basics.title && <p className="rp-subtitle">{cleanText(basics.title)}</p>}
                   <div className="rp-contacts">
-                    {basics.location && <span className="rp-contact-item">{basics.location}</span>}
+                    {basics.location && <span className="rp-contact-item">{cleanText(basics.location)}</span>}
                     {basics.location && basics.email && <span className="rp-sep">|</span>}
-                    {basics.email && <span className="rp-contact-item">{basics.email}</span>}
+                    {basics.email && <span className="rp-contact-item">{cleanText(basics.email)}</span>}
                   </div>
                 </header>
 
                 {basics.summary && (
                   <section className="rp-section">
                     <h2 className="rp-section-title">Professional Summary</h2>
-                    <p>{basics.summary}</p>
+                    <p>{cleanText(basics.summary)}</p>
                   </section>
                 )}
 
@@ -409,24 +415,24 @@ export default function SharedApplicationPage() {
                       <article key={idx} className="rp-role">
                         <header className="rp-role-head">
                           <h3 className="rp-role-heading">
-                            <span className="rp-role-title">{exp.role || exp.title}</span>
+                            <span className="rp-role-title">{cleanText(exp.role || exp.title)}</span>
                             {exp.company && (
                               <>
                                 {' '}<span className="rp-dash">|</span>{' '}
-                                <span className="rp-company">{exp.company}</span>
+                                <span className="rp-company">{cleanText(exp.company)}</span>
                               </>
                             )}
                           </h3>
                           <div className="rp-role-meta">
-                            {exp.location && <span className="rp-role-location">{exp.location}</span>}
+                            {exp.location && <span className="rp-role-location">{cleanText(exp.location)}</span>}
                             {exp.location && exp.period && <span className="rp-sep">|</span>}
-                            {exp.period && <span className="rp-role-date">{exp.period}</span>}
+                            {exp.period && <span className="rp-role-date">{normalizeDateRangePeriod(exp.period, 'en-dash')}</span>}
                           </div>
                         </header>
                         {Array.isArray(exp.bullets) && (
                           <ul className="rp-bullets">
                             {exp.bullets.map((b: string, bIdx: number) => (
-                              <li key={bIdx}>{b}</li>
+                              <li key={bIdx}>{cleanText(b)}</li>
                             ))}
                           </ul>
                         )}
@@ -439,7 +445,7 @@ export default function SharedApplicationPage() {
                   <section className="rp-section">
                     <h2 className="rp-section-title">Core Skills</h2>
                     {resume.skillsFlat.map((line: string, idx: number) => (
-                      <p key={idx} className="rp-skills-flat-line">{line}</p>
+                      <p key={idx} className="rp-skills-flat-line">{cleanText(line)}</p>
                     ))}
                   </section>
                 )}
@@ -451,12 +457,14 @@ export default function SharedApplicationPage() {
                       <article key={idx} className="rp-role rp-edu-row">
                         <header className="rp-role-head">
                           <h3 className="rp-role-heading">
-                            <span className="rp-role-title">{edu.degree}</span>
+                            <span className="rp-role-title">{cleanText(edu.degree)}</span>
                             <span className="rp-dash">|</span>
-                            <span className="rp-company">{edu.school || edu.institution}</span>
+                            <span className="rp-company">{cleanText(edu.school || edu.institution)}</span>
                           </h3>
                           <div className="rp-role-meta">
-                            {edu.year && <span className="rp-role-date">{edu.year}</span>}
+                            {edu.location && <span className="rp-role-location">{cleanText(edu.location)}</span>}
+                            {edu.location && edu.year && <span className="rp-sep">|</span>}
+                            {edu.year && <span className="rp-role-date">{normalizeDateRangePeriod(edu.year, 'en-dash')}</span>}
                           </div>
                         </header>
                       </article>

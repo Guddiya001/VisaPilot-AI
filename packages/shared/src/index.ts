@@ -2,6 +2,10 @@ export * from './enums';
 export * from './constants';
 export * from './types';
 export * from './locales/resume_locales';
+export * from './resume-sanitizer';
+export * from './visa/eligibility';
+export * from './visa/fit-check';
+export * from './schemas/resume';
 export type {
   ICrawlerAdapter,
   IATSAdapter,

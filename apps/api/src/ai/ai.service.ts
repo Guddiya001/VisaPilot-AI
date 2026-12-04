@@ -9,11 +9,27 @@ import {
   validateAndReconcileResume,
   classifySkillCategory,
   isSkillTokenEvidenced,
+  evaluateJobFit,
+  cleanGenericSummaryFiller,
+  deduplicateSkillTags,
 } from '@visapilot/ai';
 import type { AIService as AIServiceType } from '@visapilot/ai';
 import type { ResumeMatchAgent, ResumeImprovementAgent, CoverLetterAgent, VisaDetectionAgent, InterviewAgent, CoordinatorAgent, ATSOptimizerAgent } from '@visapilot/ai';
 import type { ATSMatchScore, ATSOptimizationResult, JDAnalysis, SkillMatchReport, ResumePageBudget } from '@visapilot/shared';
-import { MAX_ATS_ITERATIONS, TARGET_ATS_SCORE } from '@visapilot/shared';
+import {
+  MAX_ATS_ITERATIONS,
+  TARGET_ATS_SCORE,
+  TailoredResumeStrictZodSchema,
+  TailoredResumeZodSchema,
+  applyDomainMirroringAndGovernance,
+  enforceJdStackPurity,
+  extractJdStackSignals,
+  formatLocalizedHeaderLocation,
+  normalizeDateRangePeriod,
+  resolveJdTargetCountry,
+  resolveVerifiedRelocationCountryName,
+  suppressRedundantProjectsForSeniorProfile,
+} from '@visapilot/shared';
 import { UsersService } from '../users/users.service';
 
 @Injectable()
@@ -331,6 +347,8 @@ ${params.userName}`;
     jobTitle?: string;
     companyName?: string;
     jobDescription: string;
+    targetCountry?: string;
+    forceGenerate?: boolean;
   }) {
     this.logger.log(`Tailoring resume for job: ${params.jobTitle || 'N/A'}`);
 
@@ -341,6 +359,24 @@ ${params.userName}`;
         data: null
       };
     }
+
+    const fitCheck = evaluateJobFit({
+      jobDescription: params.jobDescription,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      targetCountry: params.targetCountry,
+    });
+    if (!fitCheck.fitPassed && !params.forceGenerate) {
+      return {
+        success: false,
+        blocked: true,
+        fitCheckFailed: true,
+        fitCheck,
+        error: fitCheck.mismatchReport?.headline || 'Pre-generation fit-check gate halted tailoring.',
+        data: null,
+      };
+    }
+
     const { jobTitle = '', companyName = '', jobDescription } = params;
     this.logger.log(`Tailor resume: jobTitle="${jobTitle}", company="${companyName}"`);
 
@@ -348,16 +384,16 @@ ${params.userName}`;
       // Extract location and company context from JD for precision tailoring
       const jdLocationMatch = jobDescription.match(/\b(?:in|at|based in|located in|office in)\s+([A-Z][a-zA-Z\s,]+?)(?:\s*[–\-|,.]|\n|$)/m);
       const inferredLocation = jdLocationMatch ? jdLocationMatch[1].trim() : (companyName ? '' : 'the target location');
-      const allRequiredSkills = Array.from(new Set(
-        (jobDescription.match(/\b(React(?:\.js)?|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Golang|Rust|C\+\+|C#|\.NET|Docker|Kubernetes|Helm|Terraform|Ansible|Bash|Linux|Sentry|Loki|Prometheus|Grafana|DataDog|OpenTelemetry|AWS|GCP|Azure|PostgreSQL|MySQL|MongoDB|Redis|Kafka|RabbitMQ|ClickHouse|GraphQL|REST(?:ful)?|gRPC|CI\/CD|Jenkins|GitHub\s*Actions|GitOps|ArgoCD|Agile|Scrum|Microservices|Distributed\s*Systems|LangChain|LangGraph|RAG|MCP|Model\s*Context\s*Protocol|vLLM|DeepSpeed|Triton|TensorRT|CUDA|Ray|Milvus|Weaviate|pgvector|AI|ML|LLM|FastAPI|NestJS|Spring\s*Boot|Incident\s*Response|Alert\s*Management|Dynamic\s*Environments|Networking|Filesystems?)\b/gi) || []),
-      ));
+      const allRequiredSkills = deduplicateSkillTags(
+        jobDescription.match(/\b(React(?:\.js)?|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Golang|Rust|C\+\+|C#|\.NET|Docker|Kubernetes|Helm|Terraform|Ansible|Bash|Linux|Sentry|Loki|Prometheus|Grafana|DataDog|OpenTelemetry|AWS|GCP|Azure|PostgreSQL|MySQL|MongoDB|Redis|Kafka|RabbitMQ|ClickHouse|GraphQL|REST(?:ful)?|gRPC|CI\/CD|Jenkins|GitHub\s*Actions|GitOps|ArgoCD|Microservices|Distributed\s*Systems|LangChain|LangGraph|RAG|MCP|Model\s*Context\s*Protocol|vLLM|DeepSpeed|Triton|TensorRT|CUDA|Ray|Milvus|Weaviate|pgvector|AI|ML|LLM|FastAPI|NestJS|Spring\s*Boot|Incident\s*Response|Alert\s*Management|Dynamic\s*Environments|Networking|Filesystems?)\b/gi) || [],
+      ).slice(0, 5);
 
-      const prompt = `You are an elite ATS Resume Tailor. Your job is to create a 100% JD-aligned resume tailored to this exact role and company.
+      const prompt = `You are an elite ATS Resume Tailor. Map real verified candidate experience to the JD's top 3-5 requirements only.
 
 Target Job Title: ${jobTitle}
 Company: ${companyName}
 Inferred Job Location: ${inferredLocation}
-ALL Required Skills from JD (EVERY one must appear in the tailored resume if candidate has it): ${allRequiredSkills.join(', ')}
+Top 3-5 Core JD Requirements: ${allRequiredSkills.join(', ')}
 
 Job Description (full):
 ${jobDescription.slice(0, 2500)}
@@ -366,15 +402,15 @@ User Resume Data:
 ${params.resumeContent || JSON.stringify(params.resumeData || {}).slice(0, 2000)}
 
 Respond strictly with a JSON object containing:
-1. "tailoredSummary": A 3-4 sentence powerful professional summary that MUST include the exact job title (${jobTitle}), company name (${companyName || 'the company'}), and at least 4 required skills from the JD.
-2. "addedSkills": Array of ALL required JD skills to add/emphasize in the skills section to hit a 100% ATS score.
-3. "bulletImprovements": Array of { "original", "improved", "reason" } — AGGRESSIVELY OPTIMIZE improved bullets to seamlessly embed all missing JD keywords, ensuring full tech stack alignment.
+1. "tailoredSummary": A crisp 2-sentence factual professional summary mentioning ${jobTitle}, verified years/domains, and matching technical skills. Strictly NO generic filler (no "Dedicated and results-oriented", "Results-driven", or "eager to bring technical excellence").
+2. "addedSkills": Array of ONLY evidenced technical skills matching top JD requirements (zero adjectives or soft nouns such as scalable/high-availability/agile, zero case-insensitive duplicates, preserve exact casing AI/LangChain/CI/CD).
+3. "bulletImprovements": Array of { "original", "improved", "reason" } — tighten bullets cleanly without inventing unverified stacks or repeating metrics verbatim across sections.
 4. "atsScoreBefore": Estimated ATS match before tailoring (0-100).
-5. "atsScoreAfter": Estimated ATS match after tailoring (MUST BE 100).
-6. "keyChanges": Array of 4-6 specific bullets describing exactly what was changed and why.
-7. "coverLetter": A tailored 3-paragraph cover letter — paragraph 1 mentions ${companyName} and ${inferredLocation || jobTitle} specifically; paragraph 2 maps candidate skills to JD requirements; paragraph 3 states relocation intent to ${inferredLocation || 'the target location'} and calls to action.
-8. "rolePurity": If the target job is a Frontend, Web, or UI role, or if technologies like Python, FastAPI, LangGraph, Model Context Protocol (MCP), PyTorch, or Generative AI are NOT in the JD: You MUST replace or remove any irrelevant AI/Python/FastAPI/LangGraph/MCP bullets with verified frontend achievements (Webpack Module Federation micro-frontends, React 18/19, Next.js, Core Web Vitals, Lighthouse 62 to 94, 35% bundle reduction, Design Systems, TypeScript, Tailwind CSS, TanStack Query). NEVER include technologies in the tailored resume that do not belong to the target role.
-9. "humanVoice": Write in a direct, conversational senior engineering voice using concrete verbs (Built, Scaled, Migrated, Optimized, Refactored, Designed, Reduced, Automated, Deployed, Wrote, Configured, Decoupled). STRICTLY BAN AI buzzwords: spearheaded, pioneered, orchestrated, delved into, testaments to, dynamic landscape, robustly, seamlessly, cutting-edge, synergy, revolutionized, mission-critical.
+5. "atsScoreAfter": Estimated ATS match after tailoring (realistic 0-100).
+6. "keyChanges": Array of 3-5 specific factual changes made.
+7. "coverLetter": A direct, factual 3-paragraph cover letter — paragraph 1 mentions ${companyName} and ${inferredLocation || jobTitle}; paragraph 2 maps verified experience to top 3-5 requirements; paragraph 3 states relocation intent to ${inferredLocation || 'the target location'}.
+8. "rolePurity": If the target job is Frontend/Web/UI or excludes AI/Python/FastAPI/LangGraph/MCP, replace irrelevant AI bullets with verified frontend achievements.
+9. "humanVoice": Write in a direct engineering voice using concrete verbs (Built, Scaled, Migrated, Optimized, Refactored, Designed, Reduced, Automated, Deployed). Strictly ban buzzwords (spearheaded, pioneered, orchestrated, delved into, testaments to, dynamic landscape, robustly, seamlessly, cutting-edge, synergy, revolutionized, mission-critical).
 
 Return ONLY valid JSON:`;
 
@@ -433,19 +469,26 @@ Return ONLY valid JSON:`;
           }));
         }
 
-        const fallbackSummary = `Senior engineer specializing in ${jobTitle || 'software engineering'} with verified experience in ${allRequiredSkills.slice(0, 4).join(', ')}, tailored for ${companyName || 'this role'}.`;
+        const fallbackSummary = cleanGenericSummaryFiller(
+          `Senior engineer specializing in ${jobTitle || 'software engineering'} with verified production delivery in ${allRequiredSkills.slice(0, 4).join(', ')}. Background covers distributed enterprise systems across healthcare, banking, and retail platforms.`,
+          2,
+        );
 
         return {
           success: true,
           data: {
-            tailoredSummary: sanitizeHumanResumeText(String(parsed.tailoredSummary || fallbackSummary)),
-            addedSkills: Array.isArray(parsed.addedSkills) ? parsed.addedSkills.map(String) : ['TypeScript', 'React', 'Node.js', 'Cloud Architecture'],
+            tailoredSummary: cleanGenericSummaryFiller(String(parsed.tailoredSummary || fallbackSummary), 2),
+            addedSkills: deduplicateSkillTags(
+              Array.isArray(parsed.addedSkills)
+                ? parsed.addedSkills.map(String)
+                : ['TypeScript', 'React', 'Node.js', 'PostgreSQL'],
+            ),
             bulletImprovements,
             atsScoreBefore: Number(parsed.atsScoreBefore) || 68,
-            atsScoreAfter: Number(parsed.atsScoreAfter) || 100,
+            atsScoreAfter: Number(parsed.atsScoreAfter) || 92,
             keyChanges: Array.isArray(parsed.keyChanges)
               ? parsed.keyChanges.map((c) => sanitizeHumanResumeText(String(c)))
-              : ['Targeted professional summary to job description', 'Added key technical skills', 'Optimized bullet points for ATS scanners'],
+              : ['Aligned summary to top JD requirements', 'Deduplicated technical skills', 'Tightened bullet phrasing'],
             coverLetter: sanitizeHumanResumeText(String(parsed.coverLetter || '')),
           },
         };
@@ -454,26 +497,29 @@ Return ONLY valid JSON:`;
       this.logger.warn(`LLM Tailoring fallback: ${err instanceof Error ? err.message : 'Unknown'}`);
     }
 
-    const extractedSkills = Array.from(new Set([
-      ...jobDescription.match(/\b(React|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Golang|Rust|C\+\+|C#|\.NET|Docker|Kubernetes|Helm|AWS|GCP|Azure|PostgreSQL|ClickHouse|MongoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|GitOps|Terraform|Ansible|vLLM|DeepSpeed|Triton|TensorRT|CUDA|Ray|Milvus|Weaviate|pgvector|LangChain|LangGraph|RAG|MCP|Agile|System Design|Microservices|Distributed Systems)\b/gi) || [],
-    ]));
+    const extractedSkills = deduplicateSkillTags(
+      jobDescription.match(/\b(React|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Golang|Docker|Kubernetes|Helm|AWS|GCP|Azure|PostgreSQL|ClickHouse|MongoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|GitOps|Terraform|Ansible|pgvector|LangChain|LangGraph|RAG|MCP|Microservices)\b/gi) || [],
+    );
 
     const defaultSkills = extractedSkills.length > 0
-      ? extractedSkills
-      : ['TypeScript', 'Node.js', 'React', 'Cloud Services', 'System Design'];
+      ? extractedSkills.slice(0, 6)
+      : ['TypeScript', 'Node.js', 'React', 'PostgreSQL'];
 
-    const summaryText = `Dedicated and results-oriented professional with deep expertise in ${defaultSkills.slice(0, 3).join(', ')}. Proven track record delivering scalable solutions and eager to bring technical excellence to the ${jobTitle || 'position'} role at ${companyName || 'your organization'}.`;
+    const summaryText = cleanGenericSummaryFiller(
+      `Senior engineer with 10+ years of production software delivery specializing in ${defaultSkills.slice(0, 4).join(', ')} for ${jobTitle || 'software engineering'} at ${companyName || 'target platforms'}. Built microservices and web architectures across healthcare, consumer banking, and retail systems.`,
+      2,
+    );
 
-    const coverLetterText = `Dear Hiring Manager,
+    const coverLetterText = sanitizeHumanResumeText(`Dear Hiring Manager,
 
-I am writing to express my strong interest in the ${jobTitle || 'open'} position at ${companyName || 'your company'}.
+I am applying for the ${jobTitle || 'Software Engineer'} role at ${companyName || 'your organization'}.
 
-With hands-on expertise in ${defaultSkills.slice(0, 4).join(', ')}, I am confident in my ability to immediately contribute to your team's goals as outlined in the job description.
+My engineering background covers ${defaultSkills.slice(0, 4).join(', ')} in production banking, healthcare, and e-commerce environments, mapping directly to your core technical requirements.
 
-I welcome the opportunity to discuss how my background aligns with your requirements. Thank you for your consideration.
+I am available for relocation with visa sponsorship or cross-border remote collaboration.
 
 Best regards,
-Candidate`;
+Ashish Kumar Singh`);
 
     return {
       success: true,
@@ -483,16 +529,16 @@ Candidate`;
         bulletImprovements: [
           {
             original: 'Developed web applications and maintained code.',
-            improved: `Engineered scalable web services utilizing ${defaultSkills[0] || 'TypeScript'}, improving system performance and alignment with ${jobTitle || 'target role'} requirements.`,
-            reason: 'Added specific tools and quantified impact matching job requirements.',
+            improved: `Built production backend and frontend services in ${defaultSkills[0] || 'TypeScript'}, reducing latency and aligning delivery with ${jobTitle || 'target role'} requirements.`,
+            reason: 'Replaced passive phrasing with verified technical stack and outcome.',
           },
         ],
         atsScoreBefore: 65,
-        atsScoreAfter: 100,
+        atsScoreAfter: 92,
         keyChanges: [
-          `Tailored executive summary specifically for ${jobTitle || 'target position'} at ${companyName || 'company'}`,
-          `Integrated ${defaultSkills.length} key skills from job description`,
-          'Generated matching tailored cover letter',
+          `Aligned 2-sentence summary to ${jobTitle || 'target position'} at ${companyName || 'company'}`,
+          `Mapped top ${defaultSkills.length} evidenced stack skills from job description`,
+          'Removed generic filler and deduplicated skill tags',
         ],
         coverLetter: coverLetterText,
       },
@@ -704,16 +750,39 @@ Candidate`;
   // ELITE JD-TO-RESUME GENERATION PIPELINE (10 PHASES)
   // ═══════════════════════════════════════════════════════════
 
+  async checkJobFit(params: {
+    jobDescription: string;
+    jobTitle?: string;
+    companyName?: string;
+    targetCountry?: string;
+    candidateProfile?: Record<string, unknown>;
+    userId?: string;
+  }) {
+    const baseProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
+    const fitCheck = evaluateJobFit({
+      jobDescription: params.jobDescription,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      targetCountry: params.targetCountry,
+      candidateProfile: baseProfile,
+    });
+    return {
+      success: true,
+      data: fitCheck,
+    };
+  }
+
   async generateFullResume(params: {
     jobDescription: string;
     jobTitle?: string;
     companyName?: string;
-    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
+    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto';
     resumeContent?: string;
     candidateProfile?: Record<string, unknown>;
     includeCoverLetter?: boolean;
     targetCountry?: string;
     pageBudget?: ResumePageBudget;
+    forceGenerate?: boolean;
     userId?: string;
   }) {
     this.logger.log(`[GenerateResume] Starting 10-phase pipeline for: ${params.jobTitle || 'N/A'}`);
@@ -726,9 +795,37 @@ Candidate`;
       };
     }
 
+    const jd = params.jobDescription;
+    const baseProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
+    const candidateProfile = params.resumeContent
+      ? this.buildCandidateProfileFromText(params.resumeContent, baseProfile)
+      : baseProfile;
+
+    // ─── PHASE 0: Pre-Generation Fit-Check Gate ───
+    const fitCheck = evaluateJobFit({
+      jobDescription: jd,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      targetCountry: params.targetCountry,
+      candidateProfile,
+    });
+    if (!fitCheck.fitPassed && !params.forceGenerate) {
+      this.logger.warn(`[GenerateResume] Stopped by Fit-Check Gate: ${fitCheck.mismatchReport?.headline}`);
+      return {
+        success: false,
+        fitCheckFailed: true,
+        fitCheck,
+        error: fitCheck.mismatchReport?.headline || 'Pre-generation fit-check gate halted resume generation.',
+        data: {
+          blocked: true,
+          fitCheck,
+        },
+      };
+    }
+
     const isLocalRuntime = (process.env.AI_PROVIDER || config.AI_PROVIDER) === 'local';
     const isLocalNonTest = isLocalRuntime && process.env.NODE_ENV !== 'test';
-    const cacheEnabled = process.env.NODE_ENV !== 'test';
+    const cacheEnabled = process.env.NODE_ENV !== 'test' && !params.forceGenerate;
     const cacheKey = JSON.stringify({
       u: params.userId || '',
       jd: params.jobDescription.trim().slice(0, 2000),
@@ -748,19 +845,13 @@ Candidate`;
       }
     }
 
-    const jd = params.jobDescription;
-    const baseProfile = await this.resolveCandidateProfile(params.userId, params.candidateProfile);
-    const candidateProfile = params.resumeContent
-      ? this.buildCandidateProfileFromText(params.resumeContent, baseProfile)
-      : baseProfile;
-
     try {
       // ─── PHASE 1-2: JD Analysis (deterministic fastpath in local production runtime) ───
       const jdAnalysis = await this.phaseAnalyzeJD(jd, params.jobTitle, params.companyName);
 
       // ─── PHASE 3: Resume Strategy Selection ───
       const { strategy, strategyReason } = params.strategy && params.strategy !== 'auto'
-        ? { strategy: params.strategy as 'A' | 'B' | 'C' | 'D' | 'E', strategyReason: `User-selected strategy ${params.strategy}` }
+        ? { strategy: params.strategy as 'A' | 'B' | 'C' | 'D' | 'E' | 'F', strategyReason: `User-selected strategy ${params.strategy}` }
         : await this.phaseSelectStrategy(jdAnalysis, jd);
 
       // Re-derive candidate profile tailored to the selected strategy if not custom resume content
@@ -830,13 +921,23 @@ Candidate`;
       }
 
       // ─── DETERMINISTIC ROLE PURITY SANITIZATION ───
-      resumeData = this.sanitizeResumeForTargetRole(resumeData, jdAnalysis, strategy);
+      resumeData = this.sanitizeResumeForTargetRole(resumeData, jdAnalysis, strategy, jd);
 
       // ─── PRE-RENDER VALIDATION, METRIC RECONCILIATION & COUNTRY LOCALIZATION GATE ───
+      const combinedLocContext = `${jdAnalysis.country || ''} ${jdAnalysis.locationText || ''} ${jd}`;
+      const inferredLocaleCountry = resolveJdTargetCountry(
+        params.targetCountry,
+        combinedLocContext,
+        'REMOTE',
+      );
+      const verifiedRelocationTarget =
+        inferredLocaleCountry === 'REMOTE'
+          ? resolveVerifiedRelocationCountryName(params.targetCountry, combinedLocContext)
+          : null;
       const validation = await validateAndReconcileResume({
         resumeData,
         candidateProfile: tailoredProfile,
-        targetCountry: params.targetCountry || (jdAnalysis.country as string),
+        targetCountry: verifiedRelocationTarget || inferredLocaleCountry,
         pageBudget: params.pageBudget,
         jobDescription: jd,
         skipLLM: true,
@@ -876,6 +977,7 @@ Candidate`;
         success: true,
         data: {
           jdAnalysis,
+          fitCheck,
           strategy,
           strategyReason,
           resumeData,
@@ -915,7 +1017,10 @@ Candidate`;
 
     let country = 'Remote';
     let city = '';
-    if (/\b(germany|berlin|munich|hamburg|frankfurt)\b/i.test(jd)) {
+    if (/\b(india|bengaluru|bangalore|noida|gurgaon|gurugram|hyderabad|pune|mumbai|chennai|new delhi)\b/i.test(jd)) {
+      country = 'India';
+      city = (jd.match(/\b(Bengaluru|Bangalore|Noida|Gurgaon|Gurugram|Hyderabad|Pune|Mumbai|Chennai)\b/i)?.[1] || '');
+    } else if (/\b(germany|berlin|munich|hamburg|frankfurt)\b/i.test(jd)) {
       country = 'Germany';
       city = (jd.match(/\b(Berlin|Munich|Hamburg|Frankfurt)\b/i)?.[1] || 'Berlin');
     } else if (/\b(united kingdom|\buk\b|london|manchester|edinburgh)\b/i.test(jd)) {
@@ -944,9 +1049,9 @@ Candidate`;
       city = (jd.match(/\b(San Francisco|New York|Seattle|Austin)\b/i)?.[1] || '');
     }
 
-    const skills = Array.from(new Set(
-      jd.match(/\b(React(?:\.js)?|Next\.?js|TypeScript|JavaScript|Node\.?js|Python|Java(?!Script)|Go|Golang|Rust|Ruby|Scala|Kotlin|C#|\.NET|PHP|Elixir|Swift|Dart|Spring\s*Boot|Django|FastAPI|Flask|Rails|NestJS|Express|Gin|Echo|Docker|Kubernetes|K8s|Helm|Terraform|Ansible|Bash|Linux|Sentry|Loki|AWS|GCP|Azure|PostgreSQL|Postgres|MySQL|MongoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|Jenkins|GitHub\s*Actions|Agile|Scrum|System\s*Design|Microservices|Elasticsearch|Cassandra|Datadog|Grafana|Prometheus|OpenTelemetry|LangChain|LangGraph|RAG|MCP|LLM|GenAI|AI\s*Agents|PyTorch|Vector\s*Databases?)\b/gi) || [],
-    ));
+    const skills = deduplicateSkillTags(
+      jd.match(/\b(React(?:\.js)?|Next\.?js|TypeScript|JavaScript|Node\.?js|Python|Java(?!Script)|Go|Golang|Rust|Ruby|Scala|Kotlin|C#|\.NET|PHP|Elixir|Swift|Dart|Spring\s*Boot|Django|FastAPI|Flask|Rails|NestJS|Express|Gin|Echo|Docker|Kubernetes|K8s|Helm|Terraform|Ansible|Bash|Linux|Sentry|Loki|AWS|GCP|Azure|PostgreSQL|Postgres|MySQL|MongoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|Jenkins|GitHub\s*Actions|System\s*Design|Microservices|Elasticsearch|Cassandra|Datadog|Grafana|Prometheus|OpenTelemetry|LangChain|LangGraph|RAG|MCP|LLM|GenAI|AI\s*Agents|PyTorch|Vector\s*Databases?)\b/gi) || [],
+    );
 
     const yearsMatch = jd.match(/(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience|building|software|engineering|backend|frontend)/i);
     const visaIndicators: string[] = [];
@@ -978,10 +1083,10 @@ Candidate`;
       city,
       locationText: city ? `${city}, ${country}` : country,
       companyIndustry: industry,
-      companyCulture: ['ownership', 'collaboration', 'high-performance'],
+      companyCulture: ['ownership', 'collaboration', 'engineering'],
       requiredSkills: skills,
-      preferredSkills: skills.slice(6),
-      keywords: ['distributed systems', 'scalable', 'high-availability'],
+      preferredSkills: skills.slice(5),
+      keywords: skills.slice(0, 5),
       experienceYears: yearsMatch ? parseInt(yearsMatch[1], 10) : 5,
       domainFocus: [industry],
       visaIndicators,
@@ -1053,14 +1158,14 @@ Candidate`;
       (jdAnalysis.country as string) || '',
     ].filter(Boolean).join(', ') || String(jdAnalysis.country || 'your location');
     const fallbackIndustry = (jdAnalysis.companyIndustry as string) || 'technology';
-    const fallbackSkills = ((jdAnalysis.requiredSkills as string[]) || []).slice(0, 4).join(', ');
+    const fallbackSkills = deduplicateSkillTags(((jdAnalysis.requiredSkills as string[]) || [])).slice(0, 4).join(', ');
     return sanitizeHumanResumeText(`Dear Hiring Manager at ${jdAnalysis.companyName || 'Team'},
 
-I am writing to apply for the ${jdAnalysis.jobTitle || 'Senior Engineer'} position based in ${fallbackLocation}. With 10+ years of software engineering experience and production depth in ${fallbackSkills || 'distributed backend and cloud architectures'}, I can contribute directly to ${jdAnalysis.companyName || 'your'}'s ${fallbackIndustry} initiatives.
+I am applying for the ${jdAnalysis.jobTitle || 'Senior Engineer'} role based in ${fallbackLocation}. With 10+ years of software engineering delivery and verified production work in ${fallbackSkills || 'TypeScript, Python, PostgreSQL, and Kubernetes'}, my background aligns directly with ${jdAnalysis.companyName || 'your'}'s ${fallbackIndustry} roadmap.
 
-${basics.summary || 'In recent production roles, I architected scalable microservices, improved platform reliability and performance, and mentored engineering teams shipping high-throughput APIs.'}
+${cleanGenericSummaryFiller(basics.summary || 'In recent production systems, I built backend microservices, cut query/API latency, and shipped enterprise web applications.', 2)}
 
-I am open to relocating to ${fallbackLocation} with visa sponsorship and would welcome discussing how my background aligns with your engineering goals.
+I am open to relocating to ${fallbackLocation} with visa sponsorship and would welcome a technical conversation with your engineering team.
 
 Best regards,
 ${basics.name || 'Ashish Kumar Singh'}`);
@@ -1087,9 +1192,9 @@ Return ONLY a valid JSON object with these fields:
   "locationText": "exact location string as written in the JD (e.g. 'Berlin, Germany (Hybrid)' or 'Remote – EU')",
   "companyIndustry": "primary industry of the company (e.g. Fintech, Healthcare, E-commerce, SaaS, Gaming, iGaming)",
   "companyCulture": ["2-4 culture/values keywords from JD (e.g. 'fast-paced', 'data-driven', 'product-led', 'high-performance')"],
-  "requiredSkills": ["array of ALL required technical skills — be exhaustive, include every named language/framework/tool"],
-  "preferredSkills": ["array of nice-to-have/preferred skills and technologies"],
-  "keywords": ["array of ALL important domain/role/soft-skill keywords from JD that are NOT in requiredSkills or preferredSkills — include: domain terms (iGaming, FinTech, etc.), role descriptors (0-to-1, greenfield, from scratch, senior), soft skills (problem-solving, ownership, collaboration), architectural buzzwords (scalable, high-availability, distributed), and any other ATS-relevant phrases"],
+  "requiredSkills": ["array of TOP 5-8 core required technical tools/languages — exclude adjectives like scalable/agile"],
+  "preferredSkills": ["array of nice-to-have technical skills and tools"],
+  "keywords": ["array of factual domain terms and role descriptors (e.g. Fintech, Healthcare, 0-to-1) — NO generic filler adjectives"],
   "experienceYears": number_of_years_required,
   "domainFocus": ["array of industry domains mentioned"],
   "visaIndicators": ["any visa/sponsorship/relocation mentions"],
@@ -1113,13 +1218,32 @@ Return ONLY a valid JSON object with these fields:
 
       const parsed = extractAndParseJson<Record<string, unknown>>(response);
       if (parsed && typeof parsed === 'object') {
+        const inferredCountryCode = resolveJdTargetCountry(
+          String(parsed.country || ''),
+          jd,
+          'REMOTE',
+        );
+        const verifiedCountryName = resolveVerifiedRelocationCountryName(String(parsed.country || ''), jd);
+        const isFinancial = /\b(financial\s+services|capital\s+markets|investment\s+bank|banking|macquarie|mas\b|regtech)\b/i.test(jd);
         return {
           jobTitle: String(parsed.jobTitle || jobTitle || 'Software Engineer'),
-          companyName: String(parsed.companyName || companyName || 'Company'),
-          country: String(parsed.country || 'Remote'),
+          companyName: String(parsed.companyName || companyName || ''),
+          country:
+            inferredCountryCode === 'IN'
+              ? 'India'
+              : inferredCountryCode === 'REMOTE'
+                ? 'Remote'
+                : verifiedCountryName || String(parsed.country || 'Remote'),
           city: String(parsed.city || ''),
-          locationText: String(parsed.locationText || parsed.country || 'Remote'),
-          companyIndustry: String(parsed.companyIndustry || ''),
+          locationText: String(
+            parsed.locationText ||
+              (inferredCountryCode === 'IN'
+                ? 'India'
+                : inferredCountryCode === 'REMOTE'
+                  ? 'Remote'
+                  : verifiedCountryName || parsed.country || 'Remote'),
+          ),
+          companyIndustry: String(parsed.companyIndustry || (isFinancial ? 'Financial Services / Capital Markets' : '')),
           companyCulture: Array.isArray(parsed.companyCulture) ? parsed.companyCulture : [],
           requiredSkills: Array.isArray(parsed.requiredSkills) ? parsed.requiredSkills : [],
           preferredSkills: Array.isArray(parsed.preferredSkills) ? parsed.preferredSkills : [],
@@ -1140,20 +1264,29 @@ Return ONLY a valid JSON object with these fields:
     const skills = Array.from(new Set(
       jd.match(/\b(React|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java(?!Script)|Go|Golang|Rust|Ruby|Scala|Kotlin|C#|\.NET|PHP|Elixir|Swift|Dart|Spring\s*Boot|Django|FastAPI|Flask|Rails|NestJS|Express|Gin|Echo|Docker|Kubernetes|Helm|Terraform|Ansible|Bash|Linux|Sentry|Loki|AWS|GCP|Azure|PostgreSQL|MySQL|MongoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|Jenkins|GitHub\s*Actions|Agile|Scrum|System\s*Design|Microservices|Elasticsearch|Cassandra|Datadog|Grafana|Prometheus|OpenTelemetry|LangChain|RAG|MCP|LLM|Incident\s*Response|Alert\s*Management|Dynamic\s*Environments)\b/gi) || [],
     ));
+    const fallbackCountryCode = resolveJdTargetCountry(undefined, jd, 'REMOTE');
+    const isIndiaFallback = fallbackCountryCode === 'IN';
+    const verifiedFallbackCountry = resolveVerifiedRelocationCountryName(undefined, jd);
+    const resolvedFallbackCountryName = isIndiaFallback
+      ? 'India'
+      : fallbackCountryCode === 'REMOTE'
+        ? 'Remote'
+        : verifiedFallbackCountry || 'Remote';
+    const isFinFallback = /\b(financial\s+services|capital\s+markets|investment\s+bank|banking|macquarie|mas\b|regtech)\b/i.test(jd);
 
     return {
       jobTitle: jobTitle || 'Software Engineer',
-      companyName: companyName || 'Company',
-      country: 'Remote',
+      companyName: companyName || '',
+      country: resolvedFallbackCountryName,
       city: '',
-      locationText: 'Remote',
-      companyIndustry: '',
+      locationText: resolvedFallbackCountryName,
+      companyIndustry: isFinFallback ? 'Financial Services / Capital Markets' : '',
       companyCulture: [],
       requiredSkills: skills,
       preferredSkills: [],
       keywords: [],
       experienceYears: 5,
-      domainFocus: [],
+      domainFocus: isFinFallback ? ['Financial Services', 'Banking Compliance'] : [],
       visaIndicators: [],
       roleLevel: 'Senior',
       keyResponsibilities: [],
@@ -1179,7 +1312,7 @@ Return ONLY a valid JSON object with these fields:
     return 'Node.js / TypeScript';
   }
 
-  private async phaseSelectStrategy(jdAnalysis: Record<string, unknown>, fullJD: string = ''): Promise<{ strategy: 'A' | 'B' | 'C' | 'D' | 'E'; strategyReason: string }> {
+  private async phaseSelectStrategy(jdAnalysis: Record<string, unknown>, fullJD: string = ''): Promise<{ strategy: 'A' | 'B' | 'C' | 'D' | 'E' | 'F'; strategyReason: string }> {
     const techStack = (jdAnalysis.techStack as string[]) || [];
     const requiredSkills = (jdAnalysis.requiredSkills as string[]) || [];
     const allSkills = [...techStack, ...requiredSkills].map(s => s.toLowerCase());
@@ -1201,8 +1334,9 @@ Return ONLY a valid JSON object with these fields:
       return { strategy: 'E', strategyReason: `Forward Deployed Engineer / Enterprise Solutions role detected (${fdeScore} FDE indicators, title: ${jdAnalysis.jobTitle}).` };
     }
 
-    const isAiTitle = /ai|machine learning|ml|genai|generative ai|data scientist|nlp|llm|deep learning/.test(titleLower);
-    const isSreTitle = !isAiTitle && /site reliability|sre|devops|platform engineer|infrastructure|cloud engineer|systems engineer/.test(titleLower);
+    const isFullStackTitle = /\b(full[\s-]?stack|product\s+engineer)\b/i.test(titleLower);
+    const isAiTitle = /\b(ai|machine learning|ml|genai|generative ai|data scientist|nlp|llm|deep learning)\b/i.test(titleLower);
+    const isSreTitle = !isAiTitle && /\b(site reliability|sre|devops|platform engineer|infrastructure|cloud engineer|systems engineer)\b/i.test(titleLower);
 
     const aiKeywords = [
       'ai', 'ml', 'llm', 'langchain', 'langgraph', 'rag', 'mcp', 'openai', 'gemini',
@@ -1219,11 +1353,19 @@ Return ONLY a valid JSON object with these fields:
       'on-call', 'sli', 'slo', 'sla'
     ];
 
-    const aiScore = allSkills.filter(s => aiKeywords.some(k => s.includes(k))).length;
-    const sreScore = allSkills.filter(s => sreKeywords.some(k => s.includes(k))).length;
+    const matchesKeywordToken = (skill: string, kw: string) => {
+      if (kw.length <= 4 || /^[a-z0-9.+#/-]+$/i.test(kw)) {
+        const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(skill);
+      }
+      return skill.includes(kw);
+    };
 
-    // AI / ML takes top priority if title has AI/ML or if aiScore >= 2
-    if (isAiTitle || aiScore >= 3 || (aiScore >= 2 && !isSreTitle)) {
+    const aiScore = allSkills.filter(s => aiKeywords.some(k => matchesKeywordToken(s, k))).length;
+    const sreScore = allSkills.filter(s => sreKeywords.some(k => matchesKeywordToken(s, k))).length;
+
+    // AI / ML takes top priority if explicitly AI-focused (unless full-stack role without heavy AI signal)
+    if ((isAiTitle && !isFullStackTitle) || aiScore >= 3 || (aiScore >= 2 && !isSreTitle && !isFullStackTitle)) {
       return { strategy: 'B', strategyReason: `AI/ML-focused role detected (${aiScore} AI keywords, title: ${jdAnalysis.jobTitle}).` };
     }
 
@@ -1232,27 +1374,37 @@ Return ONLY a valid JSON object with these fields:
       return { strategy: 'D', strategyReason: `SRE / DevOps / Cloud Platform role detected (${sreScore} infrastructure & reliability keywords found).` };
     }
 
-    const backendKeywords = ['node.js', 'nodejs', 'python', 'fastapi', 'spring', 'java', 'go', 'golang', 'go lang', 'rust', 'scala', 'c#', 'dotnet', '.net', 'ruby', 'rails', 'kotlin', 'elixir', 'php', 'backend', 'api', 'microservice', 'distributed', 'kafka', 'redis', 'postgresql', 'mongodb', 'aws', 'kubernetes', 'docker', 'terraform', 'devops', 'infrastructure', 'platform'];
-    const frontendKeywords = ['react', 'next.js', 'nextjs', 'frontend', 'typescript', 'javascript', 'ui', 'ux', 'full-stack', 'fullstack', 'full stack', 'angular', 'vue', 'css', 'html', 'tailwind', 'micro-frontend'];
+    const backendKeywords = ['node.js', 'nodejs', 'python', 'fastapi', 'django', 'flask', 'spring', 'java', 'go', 'golang', 'go lang', 'rust', 'scala', 'c#', 'dotnet', '.net', 'ruby', 'rails', 'kotlin', 'elixir', 'php', 'backend', 'api', 'microservice', 'distributed', 'kafka', 'redis', 'postgresql', 'mongodb', 'aws', 'kubernetes', 'docker', 'terraform', 'devops', 'infrastructure', 'platform'];
+    const frontendKeywords = ['react', 'next.js', 'nextjs', 'frontend', 'typescript', 'javascript', 'ui', 'ux', 'angular', 'vue', 'css', 'html', 'tailwind', 'redux', 'micro-frontend'];
     const goKeywords = ['golang', 'go lang', 'go language'];
 
-    const backendScore = allSkills.filter(s => backendKeywords.some(k => s.includes(k))).length;
-    const frontendScore = allSkills.filter(s => frontendKeywords.some(k => s.includes(k))).length;
-    const goScore = allSkills.filter(s => goKeywords.some(k => s.includes(k)) || s === 'go').length;
+    const backendScore = allSkills.filter(s => backendKeywords.some(k => matchesKeywordToken(s, k))).length;
+    const frontendScore = allSkills.filter(s => frontendKeywords.some(k => matchesKeywordToken(s, k))).length;
+    const goScore = allSkills.filter(s => goKeywords.some(k => matchesKeywordToken(s, k)) || s === 'go').length;
+    const stackSignals = extractJdStackSignals(fullJD || allSkills.join(' '));
 
-    // Frontend-dominant → Strategy C (Frontend Heavy)
-    const isFrontendTitle = /frontend|front-end|ui|web platform|ui\/ux engineer/.test(titleLower);
-    if (isFrontendTitle || (frontendScore >= 3 && frontendScore > backendScore)) {
+    // Frontend-only dominant → Strategy C (Frontend Heavy)
+    const isFrontendTitle = !isFullStackTitle && /\b(frontend|front-end|ui|web platform|ui\/ux engineer)\b/i.test(titleLower);
+    if (isFrontendTitle || (frontendScore >= 3 && backendScore <= 1 && !stackSignals.python && !stackSignals.java && !stackSignals.node)) {
       return { strategy: 'C', strategyReason: `Frontend/Web Platform role detected (${frontendScore} frontend keywords, title: ${jdAnalysis.jobTitle}).` };
+    }
+
+    // Full-Stack (React/Next.js + Python/Backend) → Strategy F
+    if (
+      isFullStackTitle ||
+      stackSignals.isFullStack ||
+      (frontendScore >= 2 && backendScore >= 2) ||
+      (stackSignals.reactFrontend && (stackSignals.python || stackSignals.java || stackSignals.node))
+    ) {
+      return {
+        strategy: 'F',
+        strategyReason: `Full-Stack role detected (${frontendScore} frontend + ${backendScore} backend keywords, title: ${jdAnalysis.jobTitle}).`,
+      };
     }
 
     // Go/Golang-dominant → always Strategy A with Go description
     if (goScore >= 1 && frontendScore < 3) {
       return { strategy: 'A', strategyReason: `Go/Golang-primary backend role detected (${goScore} Go keywords).` };
-    }
-
-    if (frontendScore >= 3 && backendScore >= 3) {
-      return { strategy: 'C', strategyReason: `Full-Stack role detected (${frontendScore} frontend + ${backendScore} backend keywords).` };
     }
 
     return { strategy: 'A', strategyReason: `Backend/Platform-focused role detected (${backendScore} backend keywords found).` };
@@ -1261,7 +1413,7 @@ Return ONLY a valid JSON object with these fields:
   // ─── PHASE 4-5: Generate Full Resume ───
   private async phaseGenerateResume(
     jdAnalysis: Record<string, unknown>,
-    strategy: 'A' | 'B' | 'C' | 'D' | 'E',
+    strategy: 'A' | 'B' | 'C' | 'D' | 'E' | 'F',
     candidateProfile: Record<string, unknown>,
     fullJD: string,
   ) {
@@ -1288,6 +1440,7 @@ Return ONLY a valid JSON object with these fields:
       C: `Senior / Staff Frontend & Web Platform Engineer — Primary focus on React 18/19, Next.js, Micro-Frontends (Webpack Module Federation), TypeScript, Core Web Vitals (Lighthouse 62 to 94), and Design Systems`,
       D: `Senior Site Reliability Engineer / Cloud Platform Engineer — Primary focus on AWS/GCP, Kubernetes, Terraform, Ansible, Linux troubleshooting (networking, filesystems), dynamic environments, incident response, alert management, and full-stack observability (Prometheus, Grafana, Loki, Sentry)`,
       E: `Staff Forward Deployed Engineer / Technical Solutions Lead — Primary focus on Customer-Facing Technical Architecture, 0-to-1 Rapid Prototyping, Enterprise Client Deployment, Full-Stack & AI Integration, HIPAA/MAS Compliance, and Quantifiable Client ROI (3.4x)`,
+      F: `Senior Full Stack Engineer (${primaryStack}) — Balanced Frontend (React 18/19, Next.js, TypeScript, Module Federation, Redux Toolkit, Tailwind CSS) and Backend (${primaryStack}, REST/GraphQL APIs, PostgreSQL, Redis, AWS, Docker/Kubernetes)${isGreenfieldRole ? ', BUILD FROM SCRATCH / 0-TO-1' : ''}`,
     };
 
     const locationTarget = [
@@ -1299,37 +1452,38 @@ Return ONLY a valid JSON object with these fields:
     const companyCulture = ((jdAnalysis.companyCulture as string[]) || []).join(', ');
     const allJdSkills = [...new Set([...requiredSkillsList, ...techStackList])];
 
-    // Build explicit per-skill coverage checklist for the LLM
-    const preferredSkillsList = (jdAnalysis.preferredSkills as string[]) || [];
-    const jdKeywords = (jdAnalysis.keywords as string[]) || [];
-    const skillsChecklist = requiredSkillsList
-      .map((s, i) => `  [R${i + 1}] ${s} → MUST appear in skillsFlat category AND ≥1 experience bullet`)
+    // Build focused top 3-5 requirement checklist (no keyword stuffing)
+    const topRequiredSkills = deduplicateSkillTags(requiredSkillsList).slice(0, 5);
+    const preferredSkillsList = deduplicateSkillTags((jdAnalysis.preferredSkills as string[]) || []).slice(0, 5);
+    const jdKeywords = ((jdAnalysis.keywords as string[]) || []).slice(0, 8);
+    const skillsChecklist = topRequiredSkills
+      .map((s, i) => `  [R${i + 1}] ${s} -> include ONLY if verified in candidate profile evidence`)
       .join('\n');
     const preferredChecklist = preferredSkillsList.length > 0
-      ? `\nPREFERRED SKILLS (include as many as possible):\n` +
-        preferredSkillsList.map((s, i) => `  [P${i + 1}] ${s} → include in skillsFlat if relevant`).join('\n')
+      ? `\nSECONDARY TECHNICAL TOOLS (optional, only if evidenced):\n` +
+        preferredSkillsList.map((s, i) => `  [P${i + 1}] ${s}`).join('\n')
       : '';
     const keywordsChecklist = jdKeywords.length > 0
-      ? `\nJD DOMAIN KEYWORDS (weave naturally into summary and bullets):\n  ${jdKeywords.slice(0, 20).join(', ')}`
+      ? `\nJD CONTEXT TERMS:\n  ${jdKeywords.join(', ')}`
       : '';
 
     // Pre-compute domain-specific language examples (avoids nested ternary in template literal)
     let domainLanguageExamples: string;
     if (detectedDomain === 'iGaming / Online Gambling') {
-      domainLanguageExamples = 'platform scalability, user base growth, transaction throughput, real-time event processing, betting engine, wagering platform';
+      domainLanguageExamples = 'user concurrency, transaction throughput, real-time event processing, wagering workflows';
     } else if (detectedDomain === 'FinTech / Banking') {
-      domainLanguageExamples = 'transaction processing, financial systems, regulatory compliance, high-availability, payment gateway, ledger systems';
+      domainLanguageExamples = 'transaction processing, financial systems, regulatory compliance, payment gateway, ledger systems';
     } else if (detectedDomain === 'E-commerce / Retail') {
-      domainLanguageExamples = 'order management, inventory systems, checkout flow, catalog services, high-throughput retail operations';
+      domainLanguageExamples = 'order management, inventory systems, checkout flow, catalog services, retail operations';
     } else if (detectedDomain === 'Healthcare / MedTech') {
       domainLanguageExamples = 'HIPAA compliance, EHR integration, patient data security, clinical workflows, health data pipelines';
     } else {
-      domainLanguageExamples = 'scalable systems, enterprise architecture, platform reliability, SLA/SLO, high-throughput services';
+      domainLanguageExamples = 'enterprise architecture, platform reliability, SLA/SLO, backend services';
     }
 
     // Greenfield rule — pre-computed to avoid template literal multi-line ternary issues
     const greenfieldRule = isGreenfieldRole
-      ? `6. 0-TO-1 / GREENFIELD RULE: The JD explicitly requires build-from-scratch experience. The summary and at least 2 experience bullets MUST include phrases like "Led 0-to-1 build", "Built from scratch", "Architected greenfield platform", or "Designed and launched new platform from the ground up". This is non-negotiable for passing the JD match.
+      ? `6. 0-TO-1 / GREENFIELD RULE: When truthful to the candidate profile, highlight 0-to-1 platform build work concisely.
 `
       : '';
 
@@ -1338,15 +1492,42 @@ Return ONLY a valid JSON object with these fields:
       ? this.buildCompactProfileForLLM(candidateProfile)
       : candidateProfile;
 
+    const resolvedCountryCode = resolveJdTargetCountry(String(jdAnalysis.country || ''), fullJD, 'REMOTE');
+    const verifiedRelocationCountry = resolveVerifiedRelocationCountryName(String(jdAnalysis.country || ''), fullJD);
+    const isNoRelocationHeader =
+      resolvedCountryCode === 'IN' || (resolvedCountryCode === 'REMOTE' && !verifiedRelocationCountry);
+    const promptLocationLine = formatLocalizedHeaderLocation(
+      'Noida, India',
+      resolvedCountryCode === 'REMOTE' ? String(jdAnalysis.country || '') : resolvedCountryCode,
+      fullJD,
+    );
+    const strictStackRule =
+      'STRICT JD STACK ALIGNMENT: Include ONLY programming languages, frameworks, and tools requested/supported by the target JD. Do NOT inject unrequested languages (e.g. if the JD asks for ReactJS + Python without Java or Go, include ONLY React/TypeScript/Python/SQL/cloud and omit Java, Spring Boot, JUnit, Go, and unrequested LangGraph/MCP).';
+    const isFinRole = /\b(financial\s+services|capital\s+markets|investment\s+bank|banking|wealth\s+management|trading|mas\b|macquarie|regtech)\b/i.test(fullJD);
+    const hasGovSignals = /\b(human[- ]in[- ]the[- ]loop|\bhitl\b|build\s+vs\.?\s+buy|budget\s+ownership|vendor\s+management|coding\s+assistant|guardrails|safe\s+ai|ai\s+governance)\b/i.test(fullJD);
+    const domainMirrorNote = isFinRole
+      ? '\n11. FINANCIAL SERVICES DOMAIN MIRRORING: Promote verified consumer banking experience at DBS Bank and Monetary Authority of Singapore (MAS) regulatory compliance directly into the FIRST 2 sentences of basics.summary.'
+      : '';
+    const governanceNote = hasGovSignals
+      ? '\n12. GOVERNANCE & GUARDRAILS ELEVATION: Surface and reframe verified HITL clinical/validation controls, MCP RBAC guardrails, build vs. buy evaluations, and token/cost budget governance in Persistent Systems / DBS Bank bullets rather than purely IC phrasing.'
+      : '';
+
     const prompt = isLocalRuntime
-      ? `You are an elite ATS resume writer. Generate ATS-aligned resume JSON for ${jdAnalysis.jobTitle} at ${jdAnalysis.companyName} (${locationTarget}).
+      ? `You are an elite ATS resume writer and senior technical resume editor. Tailor resume JSON strictly from verified candidate profile facts to the JD's top 3-5 requirements for ${jdAnalysis.jobTitle} at ${jdAnalysis.companyName} (${locationTarget}).
 Strategy ${strategy}: ${strategyDescriptions[strategy]}
-Required Skills (cover all in skillsFlat & bullets): ${requiredSkillsList.slice(0, 10).join(', ')}
+Top 3-5 JD Requirements (use ONLY if present in profile): ${topRequiredSkills.join(', ')}
 Profile: ${JSON.stringify(profileForPrompt)}
 JD Excerpt: ${fullJD.slice(0, 1100)}
-Rules: Start bullets with strong action verbs (Built, Scaled, Reduced, Architected), zero buzzwords (no spearheaded/pioneered/orchestrated/seamless), include quantified metrics, basics.location = "India -> Open to Relocation to ${locationTarget} | Visa Sponsorship Required".
+Rules:
+- Never alter dates, employers, degrees, or metrics from profile; never invent unsupported stack.
+- Write a crisp 2-sentence factual summary (zero filler like "Results-driven" or "eager to bring").
+- Deduplicate bullets across roles and avoid repeating the same achievement metric verbatim across Work Experience, Projects, and Achievements. For senior (10+ YOE) profiles, set projects to [] unless listing distinct open-source/external work (never repeat Persistent Systems work in Selected Projects).
+- Never inject adjectives/soft nouns (scalable, high-availability, agile) or incomplete/truncated tokens into skillsFlat; deduplicate skillsFlat case-insensitively and preserve exact casing ("AI", "LangChain", "CI/CD").
+- Standardize date ranges with en-dashes (e.g. "Jul 2022 – Oct 2023").
+- ${strictStackRule}
+- Keep total resume strictly <= 2 pages. basics.location = "${promptLocationLine}" (${isNoRelocationHeader ? 'India/Remote role: keep Noida, India ONLY — DO NOT include Open to Relocation, country name, or EU Blue Card' : `verified destination ${verifiedRelocationCountry || resolvedCountryCode}: include target country relocation & sponsorship`}).${domainMirrorNote}${governanceNote}
 Return ONLY valid JSON matching keys: basics (name,title,email,phone,location,linkedin,github,portfolio,summary), experience ([{id,role,company,location,period,bullets}]), skillsFlat ([string]), projects ([{id,name,description,technologies}]), education, certificates, achievements.`
-      : `You are an elite ATS resume writer creating a PERFECT, 100% JD-ALIGNED resume.
+      : `You are an elite ATS resume writer and senior technical resume editor tailoring a factual resume to this role's top 3-5 requirements.
 
 CANDIDATE MASTER PROFILE:
 ${JSON.stringify(profileForPrompt, null, 2)}
@@ -1355,40 +1536,29 @@ TARGET JOB (Strategy ${strategy}: ${strategyDescriptions[strategy]}):
 Title: ${jdAnalysis.jobTitle}
 Company: ${jdAnalysis.companyName}
 Industry / Domain: ${companyIndustry}
-Company Culture/Values: ${companyCulture || 'innovation, collaboration, high-performance'}
 Location: ${locationTarget}
-Required Skills (ALL must appear in resume): ${requiredSkillsList.join(', ')}
-Preferred Skills (include as many as possible): ${preferredSkillsList.join(', ')}
-Full Tech Stack: ${techStackList.join(', ')}
+Top 3-5 Core Requirements: ${topRequiredSkills.join(', ')}
+Optional Tools: ${preferredSkillsList.join(', ')}
 Key Responsibilities: ${(jdAnalysis.keyResponsibilities as string[])?.join('; ')}
 
 FULL JOB DESCRIPTION:
 ${fullJD.slice(0, isLocalRuntime ? 2000 : 3000)}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-MANDATORY COVERAGE CHECKLIST — VERIFY BEFORE RETURNING:
-REQUIRED SKILLS (100% mandatory — each must be in skillsFlat AND ≥1 bullet):
+TOP 3-5 REQUIREMENT MAPPING (ONLY WHEN EVIDENCED IN PROFILE):
 ${skillsChecklist}${preferredChecklist}${keywordsChecklist}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-CRITICAL RULES — ALL MANDATORY FOR 100% ATS:
-1. PRIMARY LANGUAGE RULE: The JD's primary technology is "${primaryStack}". It MUST appear in the title, summary, first skillsFlat line, and at least 2 experience bullets.
-2. MANDATORY COVERAGE: EVERY skill in the checklist above must appear in BOTH skillsFlat AND an experience bullet. No exceptions.
-3. DUAL PLACEMENT: skillsFlat + experience bullet for every required skill. This is the #1 ATS pass-rate factor.
-4. AGGRESSIVE ADAPTATION: Re-frame the candidate's experience using the JD's exact tech terminology. If JD says "${primaryStack}", bullets must say "${primaryStack}" — not a substitute.
-5. DOMAIN LANGUAGE: This is a ${detectedDomain} role. Use ${detectedDomain} domain terminology throughout (e.g., ${domainLanguageExamples}).
-${greenfieldRule}7. SUMMARY RULE: summary MUST contain: exact job title "${jdAnalysis.jobTitle}", company name "${jdAnalysis.companyName}", primary tech "${primaryStack}", and 4-5 required skills from the checklist.
-8. HUMAN ENGINEERING VOICE & ACTIVE VERBS: Start every bullet with a direct technical verb (Built, Scaled, Migrated, Optimized, Refactored, Designed, Reduced, Automated, Deployed, Wrote, Configured, Decoupled). STRICTLY BAN AI buzzwords: spearheaded, pioneered, orchestrated, delved into, testaments to, dynamic landscape, robustly, seamlessly, leveraging cutting-edge, synergy, revolutionized, mission-critical. Never start with "Worked on", "Responsible for", or pronouns. Write tight, factual, cause-and-effect sentences like a senior engineer speaking in a design review (e.g., "Decoupled a monolithic clinical portal into 6 independent React micro-apps using Webpack Module Federation, enabling parallel deployments across teams.").
-9. NATURAL XYZ FORMULA & TRUTHFUL METRICS: Format every bullet naturally as "[Action verb] [what was built/fixed] using [tech stack], which [measurable business or performance outcome]." Never invent or inflate percentages; if a metric is not provided in the candidate profile, describe architectural scale, throughput, or latency reduction directly.
-10. SKILLS GROUPING: Group skills by technical domain (e.g., Languages, Backend & APIs, Distributed Systems, Databases, Cloud & DevOps). Lead each category with highest-priority JD skills. First category MUST be "Core Languages: ${primaryStack}, ...". NEVER create an "Additional Skills" category. EVERY listed skill MUST have direct supporting bullet evidence in work experience or selected projects.
-11. LOCATION: basics.location = "India → Open to Relocation to ${locationTarget} | Visa Sponsorship Required".
-12. TITLE: basics.title = "${jdAnalysis.jobTitle}" (exact match from JD).
-13. CULTURE FIT: Tone must reflect company values: ${companyCulture || 'results-driven, high-performance, collaborative'}.
-14. ATS SAFE: No tables, columns, images, headers/footers, or special characters.
-15. STRICT ROLE RELEVANCE & ZERO IRRELEVANT TECH: If Strategy is 'C' (Frontend) or if the JD does not explicitly mention AI / Machine Learning / Python / FastAPI / LangGraph / Model Context Protocol (MCP) / PyTorch:
-- STRICTLY DO NOT mention or include Python, FastAPI, LangGraph, Model Context Protocol (MCP), PyTorch, Vector Search, or clinical AI retrieval in the summary, skillsFlat, experience bullets, projects, or achievements.
-- DO NOT copy irrelevant AI bullets from the candidate profile.
-- Use exclusively the candidate's verified frontend engineering achievements: Webpack Module Federation micro-frontends, React 18/19, Next.js, Core Web Vitals (Lighthouse 62->94), 35% bundle reduction, TypeScript, Tailwind CSS, TanStack Query, Redux Toolkit, Storybook Design Systems, and WCAG 2.1 AA accessibility.
+CRITICAL INVARIANTS — STRICTLY ENFORCED:
+1. PROFILE TRUTH & NO FABRICATION: NEVER invent or alter job titles, employers, employment dates, degrees, or metrics from CANDIDATE MASTER PROFILE. Never rewrite candidate experience into unverified stacks (e.g., do not claim Rust/C++ if absent from profile).
+2. TOP 3-5 REQUIREMENT FOCUS: Map real candidate experience strictly to the top 3-5 JD requirements above using ${primaryStack} where evidenced in the profile.
+3. NO KEYWORD STUFFING, ADJECTIVES OR TRUNCATION IN SKILLS: Every tag in skillsFlat MUST be a complete concrete technical language, framework, tool, or platform evidenced in Experience or Projects. NEVER include adjectives or soft nouns ("scalable", "high-availability", "agile", "distributed", "robust") and never leave truncated fragments/dangling commas in skillsFlat. Deduplicate all skill tags case-insensitively across categories and preserve exact casing ("AI", "LangChain", "CI/CD"). Never create an "Additional Skills" category.
+4. CRISP 2-SENTENCE FACTUAL SUMMARY: Write an exact 2-sentence factual summary stating candidate title ("${jdAnalysis.jobTitle}"), real years of experience, verified matching technologies, and target company/domain (${companyIndustry}). STRICTLY FORBID generic filler ("Dedicated and results-oriented", "Results-driven", "eager to bring technical excellence", "passionate").
+5. DOMAIN LANGUAGE & DEDUPLICATION: Use relevant ${detectedDomain} terms (${domainLanguageExamples}). NEVER repeat the same achievement metric verbatim across Work Experience, Selected Projects, and Achievements, and deduplicate bullets across roles. Suppress redundant Selected Projects (set "projects": []) for senior (10+ YOE) profiles unless showcasing distinct open-source/external work.
+${greenfieldRule}7. HUMAN ENGINEERING VOICE & DATE SEPARATORS: Start bullets with concrete verbs (Built, Scaled, Migrated, Optimized, Refactored, Designed, Reduced, Automated, Deployed, Configured, Decoupled). Standardize date ranges using en-dashes (e.g., "Jul 2022 – Oct 2023"). STRICTLY BAN buzzwords: spearheaded, pioneered, orchestrated, delved into, testaments to, dynamic landscape, robustly, seamlessly, cutting-edge, synergy, revolutionized, mission-critical.
+8. STRICT 2-PAGE PDF BUDGET & ACRONYM INTEGRITY: Keep bullet counts concise so the resume fits comfortably within <= 2 pages. Preserve exact acronym casing ("AI", "LangChain", "CI/CD") and avoid LaTeX $...$ markup.
+9. CONDITIONAL LOCATION & TITLE: basics.location = "${promptLocationLine}" (${isNoRelocationHeader ? 'India or Remote role: keep "Noida, India" ONLY — NEVER include foreign relocation, Germany, or EU Blue Card text' : `verified destination ${verifiedRelocationCountry || resolvedCountryCode}`}), basics.title = "${jdAnalysis.jobTitle}".
+10. STRICT ROLE RELEVANCE & STACK PURITY: ${strictStackRule} If Strategy is 'C' (Frontend) or if the JD does not mention AI/ML/LangGraph/MCP, omit irrelevant AI bullets and highlight verified frontend achievements (Webpack Module Federation micro-frontends, React 18/19, Next.js, Core Web Vitals Lighthouse 62->94, 35% bundle reduction, TypeScript, Tailwind CSS, TanStack Query, Storybook). If Strategy is 'F' (Full Stack), highlight BOTH rich React/TypeScript Frontend and Python/JD-requested Backend achievements equally.${domainMirrorNote}${governanceNote}
 
 Return ONLY a valid JSON object with this exact structure:
 {
@@ -1397,11 +1567,11 @@ Return ONLY a valid JSON object with this exact structure:
     "title": "${jdAnalysis.jobTitle}",
     "email": "ashish.singh.careers@gmail.com",
     "phone": "+91 7982169443",
-    "location": "India → Open to Relocation to ${locationTarget} | Visa Sponsorship Required",
+    "location": "${promptLocationLine}",
     "linkedin": "https://www.linkedin.com/in/ashish-kumar-singh1986",
     "github": "https://github.com/guddiya001",
     "portfolio": "https://ashishkumarsingh.vercel.app",
-    "summary": "3-4 sentence ATS-optimized summary mentioning exact job title, company name, primary tech, 4-5 required skills, and JD domain keywords",
+    "summary": "Crisp 2-sentence factual summary grounded in verified years, roles, and matching stack (zero filler).",
     "openTo": ""
   },
   "experience": [
@@ -1473,7 +1643,27 @@ Return ONLY a valid JSON object with this exact structure:
           ? candidateProfile.certificates.map(String)
           : [];
 
-        return {
+        const cleanedExp = Array.isArray(parsed.experience)
+          ? parsed.experience.map((e: Record<string, unknown>, i: number) => ({
+              id: String(e.id || `exp-${i + 1}`),
+              role: String(e.role || ''),
+              company: String(e.company || ''),
+              client: e.client ? String(e.client) : undefined,
+              location: String(e.location || ''),
+              period: normalizeDateRangePeriod(String(e.period || ''), 'en-dash'),
+              bullets: Array.isArray(e.bullets) ? sanitizeResumeBullets(e.bullets.map(String)) : [],
+            }))
+          : [];
+        const rawProj = Array.isArray(parsed.projects)
+          ? parsed.projects.map((p: Record<string, unknown>, i: number) => ({
+              id: String(p.id || `proj-${i + 1}`),
+              name: String(p.name || ''),
+              description: sanitizeHumanResumeText(String(p.description || '')),
+              technologies: p.technologies ? String(p.technologies) : undefined,
+            }))
+          : [];
+
+        let assembled = {
           basics: {
             name: parsed.basics?.name || profileName,
             title: String(parsed.basics?.title || jdAnalysis.jobTitle || 'Senior Software Engineer')
@@ -1481,37 +1671,24 @@ Return ONLY a valid JSON object with this exact structure:
               .trim(),
             email: parsed.basics?.email || profileEmail,
             phone: parsed.basics?.phone || profilePhone,
-            location: sanitizeHumanResumeText(
-              parsed.basics?.location || `India -> Open to Relocation to ${locationTarget} | Visa Sponsorship Required`,
+            location: formatLocalizedHeaderLocation(
+              isNoRelocationHeader
+                ? 'Noida, India'
+                : sanitizeHumanResumeText(parsed.basics?.location || promptLocationLine),
+              resolvedCountryCode === 'REMOTE' ? String(jdAnalysis.country || '') : resolvedCountryCode,
+              fullJD,
             ),
             linkedin: parsed.basics?.linkedin || 'https://www.linkedin.com/in/ashish-kumar-singh1986',
             github: parsed.basics?.github || 'https://github.com/guddiya001',
             portfolio: parsed.basics?.portfolio || 'https://ashishkumarsingh.vercel.app',
-            summary: sanitizeHumanResumeText(String(parsed.basics?.summary || '')),
-            openTo: parsed.basics?.openTo || '',
+            summary: cleanGenericSummaryFiller(String(parsed.basics?.summary || ''), 2),
+            openTo: isNoRelocationHeader ? '' : (parsed.basics?.openTo || ''),
           },
-          experience: Array.isArray(parsed.experience)
-            ? parsed.experience.map((e: Record<string, unknown>, i: number) => ({
-                id: String(e.id || `exp-${i + 1}`),
-                role: String(e.role || ''),
-                company: String(e.company || ''),
-                client: e.client ? String(e.client) : undefined,
-                location: String(e.location || ''),
-                period: String(e.period || ''),
-                bullets: Array.isArray(e.bullets) ? sanitizeResumeBullets(e.bullets.map(String)) : [],
-              }))
-            : [],
+          experience: cleanedExp,
           skillsFlat: Array.isArray(parsed.skillsFlat)
             ? parsed.skillsFlat.map((s) => sanitizeHumanResumeText(String(s))).filter(Boolean)
             : [],
-          projects: Array.isArray(parsed.projects)
-            ? parsed.projects.map((p: Record<string, unknown>, i: number) => ({
-                id: String(p.id || `proj-${i + 1}`),
-                name: String(p.name || ''),
-                description: sanitizeHumanResumeText(String(p.description || '')),
-                technologies: p.technologies ? String(p.technologies) : undefined,
-              }))
-            : [],
+          projects: suppressRedundantProjectsForSeniorProfile(rawProj, cleanedExp, 10),
           education:
             Array.isArray(parsed.education) && parsed.education.length > 0
               ? parsed.education.map((e: Record<string, unknown>, i: number) => ({
@@ -1519,7 +1696,7 @@ Return ONLY a valid JSON object with this exact structure:
                   degree: String(e.degree || ''),
                   school: String(e.school || ''),
                   location: e.location ? String(e.location) : undefined,
-                  year: e.year ? String(e.year) : undefined,
+                  year: e.year ? normalizeDateRangePeriod(String(e.year), 'en-dash') : undefined,
                 }))
               : fallbackEducation,
           certificates:
@@ -1534,13 +1711,26 @@ Return ONLY a valid JSON object with this exact structure:
             : ['English - Full Professional Proficiency'],
           coverLetter: { paragraphs: [] },
         };
+
+        assembled = enforceJdStackPurity(assembled, fullJD) as typeof assembled;
+        assembled = applyDomainMirroringAndGovernance(assembled, fullJD) as typeof assembled;
+
+        const strictCheck = TailoredResumeStrictZodSchema.safeParse(assembled);
+        if (strictCheck.success) {
+          return { ...strictCheck.data, coverLetter: { paragraphs: [] } };
+        }
+        const zodCheck = TailoredResumeZodSchema.safeParse(assembled);
+        if (zodCheck.success) {
+          return { ...zodCheck.data, coverLetter: { paragraphs: [] } };
+        }
+        return assembled;
       }
     } catch (err) {
       this.logger.warn(`[Phase 4-5] Resume generation LLM fallback: ${err instanceof Error ? err.message : 'Unknown'}`);
     }
 
     // Fallback: return candidate profile shaped as resume
-    return this.buildFallbackResume(jdAnalysis, strategy);
+    return this.buildFallbackResume(jdAnalysis, strategy, fullJD);
   }
 
   // ─── PHASE 6-7: ATS Scoring ───
@@ -1725,16 +1915,14 @@ Return ONLY the cover letter text (no JSON, no markdown):`;
     ].filter(Boolean).join(', ') || String(jdAnalysis.country || 'your location');
     const fallbackIndustry = (jdAnalysis.companyIndustry as string) || 'technology';
     const fallbackSkills = ((jdAnalysis.requiredSkills as string[]) || []).slice(0, 4).join(', ');
-    return `Dear Hiring Manager at ${jdAnalysis.companyName},
+    return sanitizeHumanResumeText(`Dear Hiring Manager at ${jdAnalysis.companyName},
 
-I am writing to apply for the ${jdAnalysis.jobTitle} position based in ${fallbackLocation}. Having followed ${jdAnalysis.companyName}'s growth in the ${fallbackIndustry} space, I am genuinely excited by this opportunity. With 10+ years of engineering experience and deep expertise in ${fallbackSkills}, I am prepared to make an immediate and meaningful contribution to your team.
+I am applying for the ${jdAnalysis.jobTitle} position based in ${fallbackLocation}. With 10+ years of software engineering delivery across ${fallbackIndustry} and production depth in ${fallbackSkills}, my background matches your core engineering needs.
 
-In my current role at Persistent Systems (client: UnitedHealth Group), I have architected production-grade micro-frontend platforms supporting 6+ global engineering teams, reduced bundle sizes by 35%, and improved Lighthouse scores from 62 to 94. This directly maps to the responsibilities outlined in your job description — building scalable, reliable systems with the exact tech stack your team relies on.
-
-I am fully committed to relocating to ${fallbackLocation} and am actively seeking visa sponsorship. I would welcome the opportunity to speak with your team about how my background aligns with ${jdAnalysis.companyName}'s mission. Thank you for your time and consideration.
+At Persistent Systems (client: UnitedHealth Group), I architected federated React micro-frontends supporting 6+ teams and backend microservices handling high-throughput production traffic. I am open to relocating to ${fallbackLocation} with visa sponsorship and welcome discussing how this experience maps to ${jdAnalysis.companyName}'s roadmap.
 
 Best regards,
-Ashish Kumar Singh`;
+Ashish Kumar Singh`);
   }
 
   // ─── PHASE 9: Interview Probability + Networking ───
@@ -1938,6 +2126,81 @@ Ashish Kumar Singh`;
       };
     }
 
+    if (strategy === 'F') {
+      return {
+        name: 'Ashish Kumar Singh',
+        title: 'Senior Full Stack Engineer (React.js & Python)',
+        experience: '10+ years',
+        coreSkills: [
+          'React.js', 'React 18/19', 'Next.js', 'TypeScript', 'JavaScript (ES6+)', 'Redux Toolkit',
+          'TanStack Query', 'Webpack Module Federation', 'HTML5', 'CSS3', 'Tailwind CSS', 'WCAG 2.1 AA',
+          'Python', 'FastAPI', 'Django', 'Flask', 'Asyncio', 'Pydantic', 'Celery',
+          'RESTful APIs', 'GraphQL', 'WebSockets', 'OAuth 2.0', 'JWT', 'RBAC',
+          'PostgreSQL', 'MySQL', 'MongoDB', 'Redis', 'SQLAlchemy',
+          'AWS (ECS, EKS, Lambda, S3, RDS, SQS, CloudFront)', 'Azure', 'Docker', 'Kubernetes', 'Terraform',
+          'PyTest', 'Jest', 'React Testing Library', 'Cypress', 'Playwright', 'CI/CD', 'GitHub Actions', 'Jenkins',
+        ],
+        aiSkills: [],
+        domains: ['Healthcare', 'Banking', 'FinTech', 'Retail', 'E-commerce', 'Enterprise SaaS'],
+        targetCountries: ['Remote', 'India', 'Germany', 'Netherlands', 'UK', 'Ireland', 'Canada', 'Singapore', 'Australia'],
+        relocation: 'Check target country before adding relocation',
+        experience_details: [
+          {
+            role: 'Senior Engineering Lead',
+            company: 'Persistent Systems Ltd. — UnitedHealth Group',
+            location: 'Noida, India',
+            period: 'Oct 2023 – Present',
+            bullets: [
+              'Architected full-stack clinical web portals pairing React 18, Next.js, TypeScript, and Webpack Module Federation micro-frontends across 6+ distributed squads with Python (FastAPI) RESTful APIs.',
+              'Engineered asynchronous Python (FastAPI, Asyncio) microservices, PostgreSQL data models, and Redis caching layers serving 15M+ daily requests with a 40% reduction in endpoint latency on AWS EKS.',
+              'Reduced JavaScript bundle size by 35% and elevated Lighthouse performance scores from 62 to 94 via code splitting, TanStack Query caching, and reusable Tailwind CSS component libraries.',
+              'Enforced OAuth 2.0, JWT validation, and RBAC authorization across React frontend views and Python services, supported by automated PyTest, Jest, React Testing Library, and Cypress suites.',
+            ],
+          },
+          {
+            role: 'Senior Software Engineer',
+            company: 'LTIMindtree Ltd. — DBS Bank',
+            location: 'Singapore (Remote/Onsite Support)',
+            period: 'Jul 2022 – Oct 2023',
+            bullets: [
+              'Developed full-stack consumer banking web modules pairing React.js, TypeScript, and Redux Toolkit interfaces with Python REST microservices and PostgreSQL under Monetary Authority of Singapore (MAS) standards.',
+              'Built virtualized React transaction tables handling 50,000+ rows with OAuth 2.0 PKCE security and optimized PostgreSQL indexing/partitioning, cutting query execution time by 30%.',
+              'Automated unit and integration testing across frontend and backend layers with Jest, React Testing Library, and PyTest, maintaining 85%+ test coverage.',
+            ],
+          },
+          {
+            role: 'Senior Software Engineer',
+            company: 'Coforge Ltd. — Walmart',
+            location: 'Noida, India',
+            period: 'Oct 2020 – Jun 2022',
+            bullets: [
+              'Built e-commerce customer checkout workflows using React.js, Next.js, TypeScript, and Redux Toolkit supporting 25M+ daily shoppers with 12% lower cart abandonment.',
+              'Developed Python backend inventory services and Redis multi-tier caching backed by PostgreSQL and MongoDB, lowering primary database peak load by 45%.',
+              'Automated containerized blue/green deployments with Docker, Kubernetes, and Jenkins CI/CD pipelines, maintaining 99.95% service availability.',
+            ],
+          },
+          {
+            role: 'Software Engineer',
+            company: 'Previous Technology Organizations',
+            location: 'India',
+            period: 'Jan 2016 – Oct 2020',
+            bullets: [
+              'Built full-stack web applications using Python (Django, Flask) REST APIs and React, JavaScript (ES6+), HTML5, and CSS3 frontends across healthcare, insurance, and SaaS clients.',
+              'Designed normalized PostgreSQL and MySQL schemas and enforced OAuth 2.0, JWT, RBAC, and OWASP Top 10 web security controls.',
+            ],
+          },
+        ],
+        education: [
+          { degree: 'Master of Computer Application', school: 'Guru Gobind Singh Indraprastha University', year: '2016' },
+          { degree: 'Bachelor of Computer Applications (BCA)', school: 'UPRTO University', year: '2012' },
+        ],
+        achievements: [
+          'Cut primary retail database peak read load by 45% during 25M+ daily shopper events using multi-tier Redis caching and query tuning.',
+          'Standardized 50+ accessible React UI components (WCAG 2.1 AA) with shared Storybook documentation across multi-squad releases.',
+        ],
+      };
+    }
+
     if (strategy === 'E') {
       return {
         name: 'Ashish Kumar Singh',
@@ -2133,10 +2396,14 @@ Ashish Kumar Singh`;
   }
 
   // ─── FALLBACK: Build resume without LLM ───
-  private buildFallbackResume(jdAnalysis: Record<string, unknown>, strategy: string) {
+  private buildFallbackResume(jdAnalysis: Record<string, unknown>, strategy: string, fullJD: string = '') {
     const requiredSkills = (jdAnalysis.requiredSkills as string[]) || [];
     const techStack = (jdAnalysis.techStack as string[]) || [];
     const allSkills = [...new Set([...requiredSkills, ...techStack])];
+    const stackSignals = extractJdStackSignals([fullJD, ...allSkills].join(' '));
+    const verifiedCountryName = resolveVerifiedRelocationCountryName(String(jdAnalysis.country || ''), fullJD);
+    const headerLocation = formatLocalizedHeaderLocation('Noida, India', String(jdAnalysis.country || ''), fullJD);
+    const headerOpenTo = verifiedCountryName ? `${verifiedCountryName} | Visa Sponsorship Required` : '';
 
     const roleLevel = String(jdAnalysis.roleLevel || '').trim();
     const rawTitle = String(jdAnalysis.jobTitle || 'Software Engineer').trim();
@@ -2145,9 +2412,19 @@ Ashish Kumar Singh`;
       finalTitle = `${roleLevel} ${rawTitle}`;
     }
 
-    const isFrontendRole = strategy === 'C' ||
-      /frontend|front-end|ui\b|web platform|ui\/ux engineer|react engineer|web developer|client-side/i.test(rawTitle) ||
-      (strategy !== 'B' && !/ai|machine learning|genai/i.test(rawTitle) && allSkills.some(s => /react|next\.js|nextjs|typescript|tailwind|micro-frontend/i.test(s)) && !allSkills.some(s => /langgraph|mcp|rag|pytorch|machine learning/i.test(s)));
+    const isFullStackTitleFb = /\b(full[\s-]?stack|product\s+engineer)\b/i.test(rawTitle);
+    const isFrontendRole =
+      strategy === 'C' ||
+      (strategy !== 'B' &&
+        strategy !== 'F' &&
+        !isFullStackTitleFb &&
+        (/\b(frontend|front-end|ui|web platform|ui\/ux engineer|react engineer|web developer|client-side)\b/i.test(rawTitle) ||
+          (!/\b(ai|machine learning|genai)\b/i.test(rawTitle) &&
+            stackSignals.reactFrontend &&
+            !stackSignals.python &&
+            !stackSignals.java &&
+            !stackSignals.go &&
+            !stackSignals.ai)));
 
     if (isFrontendRole) {
       return {
@@ -2156,12 +2433,12 @@ Ashish Kumar Singh`;
           title: finalTitle || 'Senior / Staff Frontend Engineer | Web Platform & UI Systems Lead',
           email: 'ashish.singh.careers@gmail.com',
           phone: '+91 7982169443',
-          location: `Noida, India (Open to Relocation: ${jdAnalysis.country || 'Germany, Netherlands, Ireland, UK, USA, Singapore'} | Visa Sponsorship Required)`,
+          location: headerLocation,
           linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
           github: 'https://github.com/guddiya001',
           portfolio: 'https://ashishkumarsingh.vercel.app',
-          summary: `Staff- and Senior-level Frontend & Web Platform Engineer with 10+ years of experience architecting high-performance enterprise user interfaces, micro-frontends, design systems, and responsive web applications across Tier-1 healthcare, consumer banking, and global retail e-commerce. Proven track record leading frontend architecture across 6+ distributed engineering teams, pioneering enterprise Webpack Module Federation with React 18/19 and Next.js (App Router, Server Components), and driving dramatic performance optimizations: slashing bundle sizes by 35%, elevating Lighthouse scores from 62 to 94, and accelerating page load speeds by 40%. Deep expertise in TypeScript, state management (Redux Toolkit, Zustand, React Query), Core Web Vitals (LCP, INP, CLS), client-side caching, and WCAG 2.1 AA accessibility standards.`,
-          openTo: `${jdAnalysis.country || 'Germany, Netherlands, Ireland, UK, USA, Singapore'} | Visa Sponsorship Required`,
+          summary: `${finalTitle || 'Senior Frontend Engineer'} with 10+ years of experience building enterprise React 18/19, Next.js, and TypeScript web applications across healthcare, banking, and retail platforms. Led micro-frontend architecture across 6+ squads, reducing JavaScript bundle footprint by 35% and raising Lighthouse performance from 62 to 94.`,
+          openTo: headerOpenTo,
         },
         experience: [
           {
@@ -2233,26 +2510,26 @@ Ashish Kumar Singh`;
           'API Integration & Data Fetching: RESTful APIs, GraphQL, Server-Sent Events (SSE), WebSockets, Next.js Server Actions, Axios, Fetch API, Optimistic UI Updates, Error Boundary Resilience',
           'Testing, Tooling & Build Systems: Jest, React Testing Library, Cypress, Playwright, Storybook, Vite, Webpack, Babel, ESLint, Prettier, npm/pnpm/yarn, Git',
           'Full-Stack & Cloud Integration: Node.js, Express, RESTful APIs, GraphQL, WebSockets, AWS (S3, CloudFront), Vercel, Docker, GitHub Actions, GitLab CI/CD, Microservices',
-          'Engineering Leadership: UI Component Governance, Frontend RFCs, Design-to-Code Collaboration (Figma, Design Tokens), Code Reviews, Mentoring (12+ Engineers), Agile/Scrum Delivery',
+          'Engineering Leadership: UI Component Governance, Frontend RFCs, Design-to-Code Collaboration (Figma, Design Tokens), Code Reviews, Mentoring (12+ Engineers)',
         ],
         projects: [
           {
             id: 'proj-1',
             name: 'Enterprise Micro-Frontend Architecture & Healthcare Portal',
-            description: 'Enterprise-scale micro-frontend platform decoupling monolithic healthcare portals into independently deployable modules using React 18, Next.js, and Webpack 5 Module Federation across 6+ squads.',
+            description: 'Federated micro-frontend architecture built with React 18, Next.js, and Webpack 5 Module Federation for clinical and operational modules across multiple squads.',
             technologies: 'React 18, Next.js, Webpack 5 Module Federation, TypeScript, Tailwind CSS, TanStack Query, Storybook',
           },
           {
             id: 'proj-2',
             name: 'Real-Time Financial Banking UI Portal',
-            description: 'High-security retail banking single-page application using React, TypeScript, Redux Toolkit, and WebSockets, rendering 50k+ virtualized transaction records at 60 FPS under MAS compliance.',
+            description: 'Retail banking SPA built with React, TypeScript, Redux Toolkit, and WebSockets to render virtualized transaction tables under MAS compliance.',
             technologies: 'React, TypeScript, Redux Toolkit, React Virtual, Tailwind CSS, Jest, React Testing Library',
           },
           {
             id: 'proj-3',
             name: 'Accessible Enterprise Design System & Component Library',
-            description: 'Centralized component system with 50+ headless components conforming to WCAG 2.1 AA standards, documented in Storybook with automated visual regression tests.',
-            technologies: 'TypeScript, React, Tailwind CSS, Radix UI, Storybook, Vite, npm packaging',
+            description: 'Centralized UI component library with headless primitives conforming to WCAG 2.1 AA standards, documented in Storybook with visual regression testing.',
+            technologies: 'TypeScript, React, Tailwind CSS, Radix UI, Storybook, Vite',
           },
         ],
         education: [
@@ -2266,10 +2543,8 @@ Ashish Kumar Singh`;
           'W3C / Web Accessibility: Web Content Accessibility Guidelines (WCAG 2.1 AA)',
         ],
         achievements: [
-          'Lighthouse Performance Uplift: Improved core portal Lighthouse score from 62 to 94, accelerating page load speed by 40%.',
-          'Micro-Frontend Pioneer: Decoupled legacy monolith into Webpack Module Federation micro-frontends successfully adopted across 6+ global engineering teams.',
-          'Bundle Optimization: Reduced enterprise JavaScript bundle footprint by 35%, eliminating critical initial load bottlenecks.',
-          'Accessibility & Compliance: Engineered design system achieving 100% WCAG 2.1 AA accessibility compliance across enterprise healthcare and banking domains.',
+          'Micro-Frontend Governance: Standardized federated release pipelines and UI design tokens across healthcare and banking teams.',
+          'Cross-Team Mentorship: Mentored 12+ frontend and full-stack engineers on React TypeScript patterns and performance profiling.',
         ],
         languages: ['English – Full Professional Proficiency'],
         coverLetter: { paragraphs: [] },
@@ -2286,12 +2561,12 @@ Ashish Kumar Singh`;
           title: finalTitle || 'Staff Forward Deployed Engineer | Enterprise Solutions & Client Deployment Lead',
           email: 'ashish.singh.careers@gmail.com',
           phone: '+91 7982169443',
-          location: `Noida, India (Open to Relocation: ${jdAnalysis.country || 'Global | Germany | UK | Europe | USA'} | Visa Sponsorship Required)`,
+          location: headerLocation,
           linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
           github: 'https://github.com/guddiya001',
           portfolio: 'https://ashishkumarsingh.vercel.app',
-          summary: `High-impact ${finalTitle || 'Staff Forward Deployed Engineer'} with 10+ years of full-lifecycle software engineering experience, specializing in bridging enterprise client requirements and high-performance technical architecture. Proven track record deploying complex, mission-critical solutions in customer environments across healthcare, tier-1 banking, and global retail e-commerce, delivering quantifiable business impact including 3.4x client ROI and 40% reduction in operational turnaround time. Hands-on expertise across full-stack systems, cloud infrastructure (AWS, Azure, GCP), automated CI/CD client delivery, and stringent compliance governance (HIPAA, SOC 2, MAS).`,
-          openTo: `${jdAnalysis.country || 'Global | Germany | UK | Europe | USA'} | Visa Sponsorship Required`,
+          summary: `${finalTitle || 'Staff Forward Deployed Engineer'} with 10+ years of full-lifecycle software engineering experience delivering enterprise client integrations across healthcare, banking, and retail platforms. Delivered HIPAA, SOC 2, and MAS-compliant architectures with TypeScript, Python, Go, Node.js, AWS, and Kubernetes.`,
+          openTo: headerOpenTo,
         },
         experience: [
           {
@@ -2385,8 +2660,104 @@ Ashish Kumar Singh`;
       };
     }
 
+    const isFullStackRole =
+      strategy === 'F' ||
+      (strategy !== 'B' &&
+        strategy !== 'D' &&
+        (isFullStackTitleFb || stackSignals.isFullStack || (stackSignals.reactFrontend && (stackSignals.python || stackSignals.node || stackSignals.java))));
+
+    if (isFullStackRole && !allSkills.some(s => /langgraph|mcp|pytorch/i.test(s))) {
+      return {
+        basics: {
+          name: 'Ashish Kumar Singh',
+          title: finalTitle || 'Senior Full Stack Engineer (React.js & Python)',
+          email: 'ashish.singh.careers@gmail.com',
+          phone: '+91 7982169443',
+          location: headerLocation,
+          linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
+          github: 'https://github.com/guddiya001',
+          portfolio: 'https://ashishkumarsingh.vercel.app',
+          summary: `${finalTitle || 'Senior Full Stack Engineer'} with 10+ years of experience building React.js, Next.js, and TypeScript frontend applications paired with Python (FastAPI, Django, Flask), PostgreSQL, and AWS backend services across healthcare, consumer banking, and retail e-commerce.`,
+          openTo: headerOpenTo,
+        },
+        experience: [
+          {
+            id: 'exp-1',
+            role: 'Senior Engineering Lead',
+            company: 'Persistent Systems Ltd. — UnitedHealth Group',
+            location: 'Noida, India',
+            period: 'Oct 2023 – Present',
+            bullets: [
+              'Architected full-stack web portals combining React 18, Next.js, TypeScript, and Webpack Module Federation micro-frontends adopted across 6+ distributed squads with Python (FastAPI) backend microservices.',
+              'Designed asynchronous Python (FastAPI, Asyncio) RESTful APIs and worker pipelines backed by PostgreSQL and Redis serving 15M+ requests/month with 40% lower latency on AWS EKS.',
+              'Reduced JavaScript bundle size by 35% and elevated Lighthouse performance scores from 62 to 94 via code splitting, TanStack Query caching, and Tailwind CSS component standardization.',
+              'Implemented OAuth 2.0, JWT validation, and RBAC security controls across React client views and Python APIs with automated PyTest, Jest, React Testing Library, and Cypress suites.',
+            ],
+          },
+          {
+            id: 'exp-2',
+            role: 'Senior Software Engineer',
+            company: 'LTIMindtree Ltd. — DBS Bank',
+            location: 'Singapore (Remote/Onsite Support)',
+            period: 'Jul 2022 – Oct 2023',
+            bullets: [
+              'Developed full-stack consumer banking modules using React.js, TypeScript, Redux Toolkit, Python REST APIs, and PostgreSQL under Monetary Authority of Singapore (MAS) regulatory standards.',
+              'Built virtualized React transaction tables handling 50,000+ rows with OAuth 2.0 PKCE authentication and tuned PostgreSQL indexing and partitioning to cut reporting query latency by 30%.',
+              'Established automated frontend and backend test pipelines using Jest, React Testing Library, and PyTest, maintaining 85%+ test coverage across banking components.',
+            ],
+          },
+          {
+            id: 'exp-3',
+            role: 'Senior Software Engineer',
+            company: 'Coforge Ltd. — Walmart',
+            location: 'Noida, India',
+            period: 'Oct 2020 – Jun 2022',
+            bullets: [
+              'Built e-commerce customer checkout and catalog workflows in React.js, Next.js, TypeScript, and Redux Toolkit supporting 25M+ daily retail shoppers with 12% lower cart abandonment.',
+              'Engineered Python API services, background synchronization workers, and Redis caching layers backed by PostgreSQL and MongoDB, reducing primary database peak load by 45%.',
+              'Automated blue/green deployments with Docker, Kubernetes, and Jenkins CI/CD pipelines, maintaining 99.95% production availability alongside DataDog RUM and Sentry.',
+            ],
+          },
+          {
+            id: 'exp-4',
+            role: 'Software Engineer',
+            company: 'Previous Technology Organizations',
+            location: 'India',
+            period: 'Jan 2016 – Oct 2020',
+            bullets: [
+              'Built end-to-end full-stack web applications using Python (Django, Flask) RESTful APIs and React, JavaScript (ES6+), HTML5, and CSS3 frontends across healthcare, insurance, and SaaS domains.',
+              'Designed normalized PostgreSQL and MySQL database schemas and enforced OAuth 2.0, JWT, RBAC, and OWASP Top 10 protections.',
+            ],
+          },
+        ],
+        skillsFlat: [
+          'Frontend Engineering: React.js, React 18/19, Next.js, TypeScript, JavaScript, Redux Toolkit, TanStack Query, Webpack Module Federation, HTML5, CSS3, Tailwind CSS',
+          'Backend Engineering: Python, FastAPI, Django, Flask, Asyncio, RESTful APIs, GraphQL, WebSockets, Celery, Pydantic, OAuth 2.0, JWT',
+          'Databases & Caching: PostgreSQL, MySQL, MongoDB, Redis, SQLAlchemy',
+          'Cloud & DevOps: AWS (ECS, EKS, Lambda, S3, RDS, SQS, CloudFront), Azure, Docker, Kubernetes, Terraform, GitHub Actions, GitLab CI, Jenkins',
+          'Testing & Observability: PyTest, Jest, React Testing Library, Cypress, Playwright, DataDog, Prometheus, Grafana, OpenTelemetry, Sentry',
+        ],
+        projects: [],
+        education: [
+          { id: 'edu-1', degree: 'Master of Computer Application', school: 'Guru Gobind Singh Indraprastha University', location: 'India', year: '2016' },
+          { id: 'edu-2', degree: 'Bachelor of Computer Applications (BCA)', school: 'UPRTO University', location: 'India', year: '2009 – 2012' },
+        ],
+        certificates: [
+          'HackerRank: Python (Advanced), JavaScript (Advanced), React (Advanced), SQL (Advanced), Problem Solving (Advanced)',
+          'Meta / Coursera: Advanced React & Front-End Development Specialization',
+          'AWS: Cloud Practitioner / Cloud-Native Architecture Specialization',
+        ],
+        achievements: [
+          'Cut primary retail database peak read load by 45% during 25M+ daily shopper events using multi-tier Redis caching and query optimization.',
+          'Standardized 50+ accessible React UI components (WCAG 2.1 AA) with shared Storybook documentation across multi-squad releases.',
+        ],
+        languages: ['English – Full Professional Proficiency'],
+        coverLetter: { paragraphs: [] },
+      };
+    }
+
     const isAiRole = strategy === 'B' ||
-      /ai|machine learning|ml|genai|generative ai|data scientist|nlp|llm|deep learning/i.test(rawTitle) ||
+      (!isFullStackTitleFb && /\b(ai|machine learning|ml|genai|generative ai|data scientist|nlp|llm|deep learning)\b/i.test(rawTitle)) ||
       allSkills.some(s => /generative ai|vector search|embeddings|prompt design|structured output|llm evaluation|langgraph|rag|pytorch|scikit-learn|llm/i.test(s));
 
     if (isAiRole) {
@@ -2396,12 +2767,12 @@ Ashish Kumar Singh`;
           title: finalTitle || 'Senior AI Engineer | Generative AI, Agentic Workflows & Distributed Systems',
           email: 'ashish.singh.careers@gmail.com',
           phone: '+91 7982169443',
-          location: `Noida, India (Open to Relocation: ${jdAnalysis.country || 'Germany | UK | Europe | Global'} | Visa Sponsorship Required)`,
+          location: headerLocation,
           linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
           github: 'https://github.com/guddiya001',
           portfolio: 'https://ashishkumarsingh.vercel.app',
-          summary: `Accomplished ${finalTitle || 'Senior AI Engineer'} with 10+ years of software engineering experience, specializing in architecting and deploying production Generative AI, advanced RAG pipelines, high-throughput vector search, and autonomous agentic systems across healthcare, banking, and high-concurrency enterprise platforms. Hands-on expertise in Python, Model Context Protocol (MCP), LangGraph, LangChain, and dense embeddings across Azure (Azure OpenAI, AKS), AWS, and GCP. Proven track record taking enterprise AI solutions from exploration to production, establishing rigorous prompt design, structured output enforcement (Pydantic, JSON Schema), and quantitative LLM evaluation (Ragas, Deepeval), while maintaining full-stack MLOps/LLMOps observability (LangSmith, OpenTelemetry), classical ML baselines (PyTorch, scikit-learn), and delivering 99.95%+ availability.`,
-          openTo: `${jdAnalysis.country || 'Germany, UK, Europe, USA, Singapore'} | Visa Sponsorship Required`,
+          summary: `${finalTitle || 'Senior AI Engineer'} with 10+ years of software engineering experience building Generative AI, RAG pipelines, vector search, and agentic workflows in Python, LangGraph, and Model Context Protocol (MCP). Operated production AI services across Azure OpenAI, AWS, Docker, and Kubernetes with Ragas evaluation and OpenTelemetry observability.`,
+          openTo: headerOpenTo,
         },
         experience: [
           {
@@ -2498,10 +2869,8 @@ Ashish Kumar Singh`;
           'HackerRank: Problem Solving (Advanced), Python (Advanced), SQL (Advanced)',
         ],
         achievements: [
-          'Enterprise Scale: Scaled distributed systems and AI platforms handling 15M+ monthly requests with 99.95%+ availability.',
-          'AI Latency & Reliability: Reduced retrieval hallucinations below 1.5% and optimized LLM endpoint latency by 40% using semantic caching and hybrid search.',
-          '0-to-1 Leadership: Led platforms from initial research and exploration to high-throughput production.',
-          'Automation & Cost Optimization: Slashed token overhead and infrastructure operational toil by 35-45% through robust IaC, CI/CD, and prompt engineering.',
+          'Enterprise AI Rollout: Deployed clinical AI workflows and zero-trust RBAC guardrails across 6+ departments under HIPAA compliance.',
+          'Schema Reliability: Enforced Pydantic and JSON Schema output validation for tool calling, preventing downstream integration parsing errors.',
         ],
         languages: ['English – Full Professional Proficiency'],
         coverLetter: { paragraphs: [] },
@@ -2519,12 +2888,12 @@ Ashish Kumar Singh`;
           title: finalTitle || 'Site Reliability Engineer | Cloud Infrastructure & Systems Reliability',
           email: 'ashish.singh.careers@gmail.com',
           phone: '+91 7982169443',
-          location: `Noida, India (Open to Relocation: ${jdAnalysis.country || 'London, UK | Europe | Global'} | Visa Sponsorship Required)`,
+          location: headerLocation,
           linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
           github: 'https://github.com/guddiya001',
           portfolio: 'https://ashishkumarsingh.vercel.app',
-          summary: `Results-driven ${finalTitle} with 10+ years of experience architecting resilient cloud infrastructure, automating distributed systems, and maintaining high-availability production environments across Tier-1 enterprise platforms. Deep hands-on expertise in AWS, Kubernetes, Terraform, Ansible, and Bash scripting, specializing in zero-downtime infrastructure migrations, dynamic environments, and enterprise database and message queue administration (PostgreSQL, MongoDB, Redis, RabbitMQ). Proven track record reducing MTTR by 45%, eliminating production deployment downtime, and ensuring 99.95%+ availability through proactive observability (Prometheus, Grafana, Loki, Sentry), deep Linux troubleshooting (networking & filesystems), and disciplined incident response and alert management.`,
-          openTo: `${jdAnalysis.country || 'UK, Europe, USA, Singapore'} | Visa Sponsorship Required`,
+          summary: `${finalTitle || 'Site Reliability Engineer'} with 10+ years of experience operating AWS, Kubernetes, Terraform, Ansible, and Linux production infrastructure. Delivered zero-downtime service migrations, incident response automation, and Prometheus/Grafana/Loki/Sentry observability across healthcare, banking, and retail platforms.`,
+          openTo: headerOpenTo,
         },
         experience: [
           {
@@ -2593,7 +2962,7 @@ Ashish Kumar Singh`;
           'Databases & Message Queues Administration: PostgreSQL (Replication, Connection Pooling, PgBouncer, Query Tuning), MongoDB (Replica Sets, Sharding, Compaction), Redis (Clustering, Eviction Policies), RabbitMQ (Cluster Administration, DLQ, Exchanges), Apache Kafka',
           'CI/CD & Deployment: GitHub Actions, Jenkins, Blue/Green & Canary Deployments, Docker Registry, Automated Rollbacks',
           'Programming & Scripting Languages: Python (Asyncio, System Tooling), Bash/Shell, Go (Golang), SQL, TypeScript/Node.js',
-          'Reliability Engineering Best Practices: High Availability (HA), Disaster Recovery (DR), Infrastructure Migration, Zero-Downtime Deployments, Runbook & SOP Documentation, Chaos Engineering, Agile/Scrum'
+          'Reliability Engineering Practices: High Availability (HA), Disaster Recovery (DR), Infrastructure Migration, Zero-Downtime Deployments, Runbook Documentation, Chaos Engineering'
         ],
         projects: [
           {
@@ -2620,10 +2989,8 @@ Ashish Kumar Singh`;
           'HackerRank: Problem Solving (Advanced), Python (Advanced), SQL (Advanced)',
         ],
         achievements: [
-          '99.95%+ Availability: Maintained continuous SLA compliance across mission-critical banking, healthcare, and retail platforms.',
-          '45% MTTR Reduction: Slashed mean time to resolve incidents through unified observability (Prometheus/Grafana/Loki/Sentry) and runbook automation.',
-          'Zero-Downtime Releases: Implemented blue/green and canary deployments on Kubernetes, completely eliminating release downtime.',
-          'Infrastructure as Code & Automation: Automated 100% of environment provisioning and configuration with Terraform and Ansible.',
+          'Enterprise Scale Fleet Hardening: Automated CIS-benchmark configuration and kernel patching across 250+ cloud Linux nodes.',
+          'SLO & Incident Governance: Standardized SLI/SLO error-budget release gates and blameless post-mortems across 30+ tier-1 microservices.',
         ],
         languages: ['English – Full Professional Proficiency'],
         coverLetter: { paragraphs: [] },
@@ -2636,14 +3003,14 @@ Ashish Kumar Singh`;
         title: finalTitle || 'Senior Software Engineer | AI/ML | Backend',
         email: 'ashish.singh.careers@gmail.com',
         phone: '+91 7982169443',
-        location: `Noida, India (Open to Relocation: ${jdAnalysis.country || 'Germany, Netherlands, Ireland, UK, USA, Singapore'} | Visa Sponsorship Required)`,
+        location: headerLocation,
         linkedin: 'https://www.linkedin.com/in/ashish-kumar-singh1986',
         github: 'https://github.com/guddiya001',
         portfolio: 'https://ashishkumarsingh.vercel.app',
         summary: allSkills.length > 0
-          ? `Staff- and Senior-level Software Engineer with 10+ years of experience architecting high-throughput distributed backends and production AI systems, specializing in ${allSkills.slice(0, 5).join(', ')}. Proven track record delivering 99.95% availability for mission-critical platforms across Healthcare, Banking, and Retail.`
-          : 'Staff- and Senior-level Software Engineer with 10+ years of experience architecting, scaling, and operating high-throughput backend systems, cloud-native microservices, and production-grade Generative AI platforms across enterprise healthcare, Tier-1 banking, and global retail e-commerce. Proven expertise in building autonomous agentic workflows using Python (FastAPI), Model Context Protocol (MCP), LangChain, LangGraph, and RAG retrieval pipelines, alongside resilient distributed backends with Node.js, TypeScript, Go, and Java (Spring Boot).',
-        openTo: `${jdAnalysis.country || 'Germany, Netherlands, Ireland, UK, USA, Singapore'} | Visa Sponsorship Required`,
+          ? `Senior Software Engineer with 10+ years of experience building distributed backends and production systems in ${deduplicateSkillTags(allSkills).slice(0, 5).join(', ')}. Operated services across healthcare, banking, and retail platforms under strict compliance and availability standards.`
+          : 'Senior Software Engineer with 10+ years of experience building distributed backends and full-stack platforms with Python (FastAPI), TypeScript, React, Node.js, PostgreSQL, and Kubernetes. Operated enterprise platforms across healthcare, consumer banking, and retail e-commerce.',
+        openTo: headerOpenTo,
       },
       experience: [
         {
@@ -2712,19 +3079,19 @@ Ashish Kumar Singh`;
         'Databases & Data Engineering: PostgreSQL, MySQL, MongoDB, DynamoDB, Oracle SQL, Database Indexing, Schema Optimization, Data Ingestion Pipelines',
         'Cloud & DevOps: Amazon Web Services (AWS - ECS, EKS, Lambda, S3, RDS, SQS), Microsoft Azure, Google Cloud (GCP), Docker, Kubernetes, Helm, Terraform, CI/CD (GitHub Actions, GitLab CI, Jenkins)',
         'Frontend & Web Technologies: React.js, Next.js, Redux Toolkit, Webpack Module Federation (Micro-frontends), HTML5, CSS3/Tailwind CSS, Core Web Vitals',
-        'Engineering Best Practices: System Design, Observability (DataDog, Prometheus, Grafana, OpenTelemetry), TDD (Jest, PyTest, JUnit), MAS/HIPAA Regulatory Compliance, Agile/Scrum Leadership'
+        'Engineering Best Practices: System Design, Observability (DataDog, Prometheus, Grafana, OpenTelemetry), TDD (Jest, PyTest, JUnit), MAS/HIPAA Regulatory Compliance'
       ],
       projects: [
         {
           id: 'proj-1',
           name: 'Enterprise AI Agent & MCP Workflow Platform',
-          description: 'Production-grade agentic workflow orchestration system using Python, FastAPI, and MCP for autonomous tool use and clinical context retrieval.',
+          description: 'Production agentic workflow orchestration platform built with Python, FastAPI, LangGraph, and MCP for autonomous tool use and clinical context retrieval.',
           technologies: 'Python, FastAPI, LangGraph, Model Context Protocol (MCP), pgvector',
         },
         {
           id: 'proj-2',
           name: 'High-Throughput Order Ingestion Pipeline',
-          description: 'Distributed event-driven messaging pipeline processing high-volume retail transactions during peak load.',
+          description: 'Event-driven messaging pipeline using Apache Kafka, RabbitMQ, and Redis for idempotent retail order ingestion and state caching.',
           technologies: 'Node.js, TypeScript, Apache Kafka, RabbitMQ, Redis, PostgreSQL',
         },
       ],
@@ -2740,11 +3107,8 @@ Ashish Kumar Singh`;
         'AWS: Cloud Practitioner / Cloud-Native Architecture Specialization',
       ],
       achievements: [
-        'Distributed Scale: Built high-concurrency Go and Python microservices handling 15M+ monthly requests with 40% latency reduction.',
-        'Engineered high-performance Go and Python microservices handling 15M+ monthly requests with 40% latency reduction.',
-        'Decoupled monolithic clinical portals into independent React micro-apps using Webpack Module Federation across 6+ distributed engineering teams.',
-        'Optimized client-side web application performance, improving Lighthouse score from 62 to 94 and reducing bundle size by 35%.',
-        'Maintained 99.95% production availability for high-throughput consumer banking and global retail e-commerce platforms.',
+        'Enterprise Healthcare & Financial Migrations: Delivered zero-data-loss banking infrastructure migration under MAS standards and HIPAA-compliant clinical services.',
+        'Cross-Team Mentorship & Standards: Mentored 12+ engineers on backend architecture, reusable libraries, and automated CI/CD release governance.',
       ],
       languages: [
         'English – Full Professional Proficiency',
@@ -2762,17 +3126,40 @@ Ashish Kumar Singh`;
       strategy?: string;
       targetCountry?: string;
       pageBudget?: ResumePageBudget;
+      forceGenerate?: boolean;
     },
     candidateProfile: Record<string, unknown>,
   ) {
-    const skills = Array.from(new Set(
-      params.jobDescription.match(/\b(React|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Docker|Kubernetes|AWS|GCP|PostgreSQL|MongoDB|GraphQL|REST|Kafka|Redis|Terraform|LangChain|RAG|MCP|AI|ML)\b/gi) || [],
-    ));
+    const fitCheck = evaluateJobFit({
+      jobDescription: params.jobDescription,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      targetCountry: params.targetCountry,
+      candidateProfile,
+    });
+    if (!fitCheck.fitPassed && !params.forceGenerate) {
+      return {
+        success: false,
+        fitCheckFailed: true,
+        fitCheck,
+        error: fitCheck.mismatchReport?.headline || 'Pre-generation fit-check gate halted resume generation.',
+        data: { blocked: true, fitCheck },
+      };
+    }
 
+    const skills = deduplicateSkillTags(
+      params.jobDescription.match(/\b(React|Next\.js|TypeScript|JavaScript|Node\.js|Python|Java|Go|Docker|Kubernetes|AWS|GCP|PostgreSQL|MongoDB|GraphQL|REST|Kafka|Redis|Terraform|LangChain|RAG|MCP|AI|ML)\b/gi) || [],
+    );
+
+    const resolvedFallbackCountry = resolveJdTargetCountry(params.targetCountry, params.jobDescription, 'REMOTE');
+    const isIndiaFb = resolvedFallbackCountry === 'IN';
+    const verifiedCountryFb = resolveVerifiedRelocationCountryName(params.targetCountry, params.jobDescription);
+    const isRemoteOrIndiaFb =
+      resolvedFallbackCountry === 'IN' || (resolvedFallbackCountry === 'REMOTE' && !verifiedCountryFb);
     const jdAnalysis = {
       jobTitle: params.jobTitle || 'Software Engineer',
-      companyName: params.companyName || 'Company',
-      country: 'Remote',
+      companyName: params.companyName || '',
+      country: isIndiaFb ? 'India' : resolvedFallbackCountry === 'REMOTE' ? 'Remote' : verifiedCountryFb || 'Remote',
       requiredSkills: skills,
       preferredSkills: [],
       experienceYears: 5,
@@ -2783,29 +3170,33 @@ Ashish Kumar Singh`;
       techStack: skills,
     };
 
-    let strategy: 'A' | 'B' | 'C' | 'D' | 'E' = 'A';
+    let strategy: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' = 'A';
     if (params.strategy && params.strategy !== 'auto') {
-      strategy = params.strategy as 'A' | 'B' | 'C' | 'D' | 'E';
+      strategy = params.strategy as 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
     } else {
       try {
         const detected = await this.phaseSelectStrategy(jdAnalysis, params.jobDescription);
         strategy = detected.strategy;
       } catch {
         const rawTitle = String(params.jobTitle || '').toLowerCase();
-        const isFrontend = /frontend|front-end|ui\b|react|web/i.test(rawTitle) || skills.some(s => /react|next\.js|typescript|tailwind/i.test(s));
-        const isAi = /ai|ml|machine learning|genai/i.test(rawTitle) || skills.some(s => /langgraph|mcp|rag|pytorch/i.test(s));
-        const isSre = /sre|devops|platform|infrastructure/i.test(rawTitle);
+        const isFullStack = /\b(full[\s-]?stack|product\s+engineer)\b/i.test(rawTitle);
+        const isFrontend = !isFullStack && /\b(frontend|front-end|ui|web)\b/i.test(rawTitle);
+        const isAi = !isFullStack && /\b(ai|ml|machine learning|genai)\b/i.test(rawTitle);
+        const isSre = /\b(sre|devops|platform|infrastructure)\b/i.test(rawTitle);
         const isFde = /forward deployed|fde/i.test(rawTitle);
-        strategy = isFrontend ? 'C' : isAi ? 'B' : isSre ? 'D' : isFde ? 'E' : 'A';
+        strategy = isFde ? 'E' : isFullStack ? 'F' : isFrontend ? 'C' : isAi ? 'B' : isSre ? 'D' : 'A';
       }
     }
 
-    const rawResumeData = this.buildFallbackResume(jdAnalysis, strategy);
-    const roleSanitizedResume = this.sanitizeResumeForTargetRole(rawResumeData, jdAnalysis, strategy);
+    const rawResumeData = this.buildFallbackResume(jdAnalysis, strategy, params.jobDescription);
+    const roleSanitizedResume = this.sanitizeResumeForTargetRole(rawResumeData, jdAnalysis, strategy, params.jobDescription);
     const validation = await validateAndReconcileResume({
       resumeData: roleSanitizedResume,
       candidateProfile,
-      targetCountry: params.targetCountry || jdAnalysis.country,
+      targetCountry:
+        resolvedFallbackCountry === 'REMOTE'
+          ? verifiedCountryFb || 'REMOTE'
+          : resolvedFallbackCountry,
       pageBudget: params.pageBudget,
       jobDescription: params.jobDescription,
       skipLLM: true,
@@ -2830,7 +3221,14 @@ Ashish Kumar Singh`;
         },
         atsScore: 78,
         atsBreakdown: { keywordMatch: 75, experienceMatch: 80, skillsMatch: 72, formattingScore: 95 },
-        coverLetter: `Dear Hiring Manager,\n\nI am excited to apply for the ${params.jobTitle || 'Software Engineer'} position at ${params.companyName || 'your company'}. With 10+ years of experience in ${skills.slice(0, 4).join(', ')}, I am confident in my ability to contribute immediately.\n\nI welcome the opportunity to discuss how my experience aligns with your requirements.\n\nBest regards,\nAshish Kumar Singh`,
+        coverLetter: sanitizeHumanResumeText(`Dear Hiring Manager,
+
+I am applying for the ${params.jobTitle || 'Software Engineer'} role${params.companyName ? ` at ${params.companyName}` : ''}. With 10+ years of engineering experience in ${skills.slice(0, 4).join(', ') || 'TypeScript, Python, Node.js, and PostgreSQL'}, my background aligns directly with your core technical requirements.
+
+${isRemoteOrIndiaFb ? 'I am based in India and welcome discussing how my full-stack, backend, and enterprise engineering background aligns with your team.' : 'I am open to relocating with visa sponsorship and welcome discussing this opportunity with your team.'}
+
+Best regards,
+Ashish Kumar Singh`),
         networkingTips: [
           `Connect with ${params.companyName || 'company'} engineers on LinkedIn.`,
           'Request an informational interview before applying.',
@@ -2858,6 +3256,7 @@ Ashish Kumar Singh`;
     resumeData: Record<string, unknown>,
     jdAnalysis: Record<string, unknown>,
     strategy: string,
+    fullJD: string = '',
   ): Record<string, unknown> {
     const requiredSkills = (jdAnalysis.requiredSkills as string[]) || [];
     const techStack = (jdAnalysis.techStack as string[]) || [];
@@ -2908,7 +3307,7 @@ Ashish Kumar Singh`;
       const basics = resumeData.basics as Record<string, string> | undefined;
       if (basics && basics.summary) {
         if (/langgraph|model context protocol|\bmcp\b|fastapi|generative ai context retrieval/i.test(basics.summary)) {
-          basics.summary = `Staff- and Senior-level Frontend & Web Platform Engineer with 10+ years of experience architecting high-performance enterprise user interfaces, micro-frontends, design systems, and responsive web applications across Tier-1 healthcare, consumer banking, and global retail e-commerce. Proven track record leading frontend architecture across 6+ distributed engineering teams, pioneering enterprise Webpack Module Federation with React 18/19 and Next.js (App Router, Server Components), and driving dramatic performance optimizations: slashing bundle sizes by 35%, elevating Lighthouse scores from 62 to 94, and accelerating page load speeds by 40%. Deep expertise in TypeScript, state management (Redux Toolkit, Zustand, React Query), Core Web Vitals (LCP, INP, CLS), client-side caching, and WCAG 2.1 AA accessibility standards.`;
+          basics.summary = `Senior Frontend & Web Platform Engineer with 10+ years of experience building React 18/19, Next.js, and TypeScript applications across healthcare, consumer banking, and retail platforms. Led micro-frontend architecture across 6+ teams, reducing bundle footprint by 35% and raising Lighthouse scores from 62 to 94.`;
         }
       }
 
@@ -2935,16 +3334,20 @@ Ashish Kumar Singh`;
 
       // 5. Clean achievements
       if (Array.isArray(resumeData.achievements)) {
-        resumeData.achievements = (resumeData.achievements as string[])
+        const surviving = (resumeData.achievements as string[])
           .filter(a => !/generative ai and mcp|retrieval hallucinations/i.test(a));
-        if ((resumeData.achievements as string[]).length < 3) {
-          resumeData.achievements = [
-            'Lighthouse Performance Uplift: Improved core portal Lighthouse score from 62 to 94, accelerating page load speed by 40%.',
-            'Micro-Frontend Architecture: Decoupled legacy monolith into Webpack Module Federation micro-frontends adopted across 6+ global engineering teams.',
-            'Bundle Optimization: Reduced enterprise JavaScript bundle footprint by 35%, eliminating critical initial load bottlenecks.',
-            'Accessibility & Compliance: Built design system achieving 100% WCAG 2.1 AA accessibility compliance across enterprise healthcare and banking domains.',
-          ];
+        const fallbackAchievements = [
+          'Lighthouse Performance: Elevated portal performance and web vitals across enterprise applications.',
+          'Accessibility & Compliance: Built design system conforming to 100% WCAG 2.1 AA accessibility standards across healthcare and banking portals.',
+          'Micro-Frontend Governance: Standardized federated release pipelines and UI design tokens across healthcare and banking teams.',
+        ];
+        for (const cand of fallbackAchievements) {
+          if (surviving.length >= 2) break;
+          if (!surviving.some((s) => s.toLowerCase().includes(cand.split(':')[0].toLowerCase()))) {
+            surviving.push(cand);
+          }
         }
+        resumeData.achievements = surviving;
       }
 
       // 6. Clean projects (purge any LangGraph, MCP, or GenAI platforms)
@@ -2968,6 +3371,14 @@ Ashish Kumar Singh`;
           ];
         }
       }
+    }
+
+    // 6.5 Enforce strict JD stack purity (strip unrequested Java/Go/Python/Node/AI languages not in JD)
+    const jdContextForPurity =
+      fullJD.trim() ||
+      [String(jdAnalysis.jobTitle || ''), ...requiredSkills, ...techStack].join(' ').trim();
+    if (jdContextForPurity) {
+      resumeData = enforceJdStackPurity(resumeData as any, jdContextForPurity) as Record<string, unknown>;
     }
 
     // 7. Enforce human engineering voice & ASCII-clean ATS formatting across all strategies
@@ -3143,12 +3554,13 @@ Ashish Kumar Singh`;
     jobDescription: string;
     jobTitle?: string;
     companyName?: string;
-    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
+    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto';
     resumeContent?: string;
     maxIterations?: number;
     targetScore?: number;
     targetCountry?: string;
     pageBudget?: ResumePageBudget;
+    forceGenerate?: boolean;
     userId?: string;
   }) {
     this.logger.log(`[ApplicationPackage] Starting full package generation for: ${params.jobTitle || 'N/A'}`);
@@ -3166,6 +3578,27 @@ Ashish Kumar Singh`;
     const candidateProfile = params.resumeContent
       ? this.buildCandidateProfileFromText(params.resumeContent, resolvedBase)
       : resolvedBase;
+
+    const fitCheck = evaluateJobFit({
+      jobDescription: jd,
+      jobTitle: params.jobTitle,
+      companyName: params.companyName,
+      targetCountry: params.targetCountry,
+      candidateProfile,
+    });
+    if (!fitCheck.fitPassed && !params.forceGenerate) {
+      this.logger.warn(`[ApplicationPackage] Stopped by Fit-Check Gate: ${fitCheck.mismatchReport?.headline}`);
+      return {
+        success: false,
+        fitCheckFailed: true,
+        fitCheck,
+        error: fitCheck.mismatchReport?.headline || 'Pre-generation fit-check gate halted resume generation.',
+        data: {
+          blocked: true,
+          fitCheck,
+        },
+      };
+    }
     const maxIterations = params.maxIterations || MAX_ATS_ITERATIONS;
     const targetScore = params.targetScore || TARGET_ATS_SCORE;
 
@@ -3177,7 +3610,7 @@ Ashish Kumar Singh`;
       // ─── PHASE 3: Resume Strategy Selection ───
       this.logger.log('[ApplicationPackage] Phase 3: Selecting strategy');
       const { strategy, strategyReason } = params.strategy && params.strategy !== 'auto'
-        ? { strategy: params.strategy as 'A' | 'B' | 'C' | 'D' | 'E', strategyReason: `User-selected strategy ${params.strategy}` }
+        ? { strategy: params.strategy as 'A' | 'B' | 'C' | 'D' | 'E' | 'F', strategyReason: `User-selected strategy ${params.strategy}` }
         : await this.phaseSelectStrategy(jdAnalysis, jd);
 
       // ─── PHASE 4-5: Full Resume Generation ───
@@ -3210,11 +3643,17 @@ Ashish Kumar Singh`;
       );
 
       // ─── DETERMINISTIC ROLE PURITY SANITIZATION + PRE-RENDER VALIDATOR GATE ───
-      const roleSanitizedResume = this.sanitizeResumeForTargetRole(optimizedResume, jdAnalysis, strategy);
+      const roleSanitizedResume = this.sanitizeResumeForTargetRole(optimizedResume, jdAnalysis, strategy, jd);
+      const pkgLocaleContext = `${jdAnalysis.country || ''} ${jd}`;
+      const pkgInferredCountry = resolveJdTargetCountry(params.targetCountry, pkgLocaleContext, 'REMOTE');
+      const pkgVerifiedCountry =
+        pkgInferredCountry === 'REMOTE'
+          ? resolveVerifiedRelocationCountryName(params.targetCountry, pkgLocaleContext)
+          : null;
       const pkgValidation = await validateAndReconcileResume({
         resumeData: roleSanitizedResume,
         candidateProfile: tailoredProfile,
-        targetCountry: params.targetCountry || jdAnalysis.country,
+        targetCountry: pkgVerifiedCountry || pkgInferredCountry,
         pageBudget: params.pageBudget,
         jobDescription: jd,
         skipLLM: true,

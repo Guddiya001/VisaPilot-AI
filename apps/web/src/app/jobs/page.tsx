@@ -15,7 +15,24 @@ import {
   Loader2,
   FileText,
   Zap,
+  Quote,
+  Building2,
+  ExternalLink,
+  ShieldAlert,
 } from 'lucide-react';
+import {
+  classifyVisaAndIndiaEligibility,
+  type VisaEligibilityStatus,
+} from '@visapilot/shared';
+import {
+  DIRECT_COUNTRY_HUBS,
+  type DirectCountryHub,
+} from '@/data/targetOrgs';
+import type {
+  DirectCrawlResponse,
+  DirectEligibilityStatus,
+  VerifiedDirectJob,
+} from '@/lib/jobs/directCareerCrawler';
 import { API_BASE, jobsApi, applicationsApi } from '@/lib/api';
 import { trackJdApplicationWithShareLink } from '@/lib/sharedApplication';
 import { PrepareAutoApplyModal, type AutoApplyTargetJob } from '@/components/PrepareAutoApplyModal';
@@ -23,7 +40,8 @@ import { PrepareAutoApplyModal, type AutoApplyTargetJob } from '@/components/Pre
 interface Job {
   id?: string;
   title: string;
-  company: string | { id?: string; name?: string; locations?: string[] };
+  company?: string | { id?: string; name?: string; locations?: string[] };
+  companyName?: string;
   description?: string;
   requirements?: string;
   location?: string;
@@ -35,10 +53,31 @@ interface Job {
   salaryMax?: number;
   salaryCurrency?: string;
   source?: any;
+  atsProvider?: string;
   sourceUrl?: string;
+  applyUrl?: string;
   url?: string;
   visaSponsorship?: string;
   visaRelocationSignal?: string;
+  eligibilityStatus?: VisaEligibilityStatus;
+  sponsorshipEvidence?: string | null;
+  matchedSchemes?: string[];
+  isAutoApplyEligible?: boolean;
+  stackOverlapPercent?: number;
+  directVerification?: {
+    status: DirectEligibilityStatus;
+    isFullyRemoteEligible: boolean;
+    hasExplicitSponsorship: boolean;
+    hasRelocationSupport: boolean;
+    matchedSnippets: string[];
+    matchedSchemes: string[];
+    blockingReason?: string;
+    sourceUrl: string;
+  };
+  workplaceType?: string;
+  secondaryLocations?: string[];
+  compensation?: string;
+  discoveredVia?: string;
   visa?: {
     status: string;
     type?: string[] | string;
@@ -57,6 +96,31 @@ function JobsContent() {
   const [countryFilter, setCountryFilter] = useState(searchParams.get('country') || '');
   const [remoteFilter, setRemoteFilter] = useState(searchParams.get('remote') || '');
   const [visaFilter, setVisaFilter] = useState(searchParams.get('visaSponsorship') || '');
+  const [eligibilityTab, setEligibilityTab] = useState<
+    'all_eligible' | 'sponsorship_confirmed' | 'india_remote'
+  >((searchParams.get('eligibility') as any) || 'all_eligible');
+  const [includeUnspecified, setIncludeUnspecified] = useState(
+    searchParams.get('includeUnspecified') === 'true',
+  );
+  const [searchEngineMode, setSearchEngineMode] = useState<'visa_finder' | 'direct_crawler'>(
+    searchParams.get('source') === 'direct' ? 'direct_crawler' : 'visa_finder',
+  );
+  const [directMode, setDirectMode] = useState<'orgs' | 'country'>('orgs');
+  const [directOrgsText, setDirectOrgsText] = useState(
+    'bliro.io\nhttps://boards.greenhouse.io/adyen\nhttps://jobs.ashbyhq.com/linear\nhttps://jobs.ashbyhq.com/vercel\nhttps://jobs.ashbyhq.com/deel\nhttps://jobs.ashbyhq.com/posthog\nhttps://boards.greenhouse.io/gitlab\nhttps://jobs.lever.co/spotify',
+  );
+  const [directCountries, setDirectCountries] = useState<DirectCountryHub[]>(['Germany', 'Netherlands']);
+  const [directRemoteOnly, setDirectRemoteOnly] = useState(false);
+  const [directStats, setDirectStats] = useState<DirectCrawlResponse['counts'] | null>(null);
+  const [directBlockedInputs, setDirectBlockedInputs] = useState<string[]>([]);
+  const [directOrgsCount, setDirectOrgsCount] = useState<number>(0);
+  const [visaFinderCounts, setVisaFinderCounts] = useState<{
+    allEligible: number;
+    sponsorshipConfirmed: number;
+    indiaRemote: number;
+    sponsorshipUnspecified: number;
+    rejected: number;
+  } | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -81,21 +145,68 @@ function JobsContent() {
   } | null>(null);
 
   const updateUrl = useCallback(
-    (query: string, pg: number, country: string, remote: string, visa: string) => {
+    (
+      query: string,
+      pg: number,
+      country: string,
+      remote: string,
+      visa: string,
+      eligibility: string = eligibilityTab,
+      unspecified: boolean = includeUnspecified,
+    ) => {
       const params = new URLSearchParams();
       if (query) params.set('query', query);
       if (country) params.set('country', country);
       if (remote) params.set('remote', remote);
       if (visa) params.set('visaSponsorship', visa);
+      if (eligibility && eligibility !== 'all_eligible') params.set('eligibility', eligibility);
+      if (unspecified) params.set('includeUnspecified', 'true');
       if (pg > 1) params.set('page', String(pg));
       const qs = params.toString();
       router.replace(`/jobs${qs ? `?${qs}` : ''}`, { scroll: false });
     },
-    [router],
+    [router, eligibilityTab, includeUnspecified],
   );
 
+  const normalizeJobWithEligibility = useCallback((rawJob: Job): Job => {
+    if (rawJob.eligibilityStatus && rawJob.sponsorshipEvidence !== undefined) {
+      return rawJob;
+    }
+    const compName =
+      rawJob.companyName ||
+      (typeof rawJob.company === 'string' ? rawJob.company : rawJob.company?.name || '');
+    const classified = classifyVisaAndIndiaEligibility({
+      title: rawJob.title,
+      description: rawJob.description,
+      requirements: rawJob.requirements,
+      location: rawJob.location,
+      country: rawJob.country,
+      companyName: compName,
+    });
+    return {
+      ...rawJob,
+      companyName: compName || undefined,
+      eligibilityStatus: classified.status,
+      sponsorshipEvidence: classified.sponsorshipEvidence,
+      matchedSchemes: classified.matchedSchemes,
+      isAutoApplyEligible: classified.isAutoApplyEligible,
+    };
+  }, []);
+
   const fetchJobs = useCallback(
-    async (query: string, pg: number, country: string, remote: string, visa: string, forceRefresh = false) => {
+    async (
+      query: string,
+      pg: number,
+      country: string,
+      remote: string,
+      visa: string,
+      forceRefresh = false,
+      eligibilityOverride?: 'all_eligible' | 'sponsorship_confirmed' | 'india_remote',
+      includeUnspecifiedOverride?: boolean,
+    ) => {
+      const activeEligibility = eligibilityOverride ?? eligibilityTab;
+      const activeUnspecified = includeUnspecifiedOverride ?? includeUnspecified;
+
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
@@ -110,35 +221,10 @@ function JobsContent() {
       if (country) params.set('country', country);
       if (remote) params.set('remote', remote);
       if (visa) params.set('visaSponsorship', visa);
+      params.set('eligibility', activeEligibility);
+      if (activeUnspecified) params.set('includeUnspecified', 'true');
       params.set('page', String(pg));
-      params.set('limit', '20');
-      
-      const cacheKey = `searchCache_${params.toString()}`;
-
-      if (!forceRefresh && typeof window !== 'undefined') {
-        try {
-          const cached = sessionStorage.getItem(cacheKey);
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (parsed && Array.isArray(parsed.data)) {
-              // Invalidate stale cache if any job had 0% match when a query was provided
-              const hasBrokenZeroMatches =
-                query &&
-                (parsed.data.length === 0 ||
-                  parsed.data.some((j: any) => !j.semanticMatch || j.semanticMatch === 0));
-              if (!hasBrokenZeroMatches) {
-                setJobs(parsed.data);
-                setAiSearchInfo(parsed.meta?.intent || null);
-                setPage(parsed.meta?.page || pg);
-                setTotalPages(parsed.meta?.totalPages || 1);
-                return; // Skip API call
-              }
-            }
-          }
-        } catch (e) {
-          console.error('Failed to load search cache', e);
-        }
-      }
+      params.set('limit', '40');
 
       setLoading(true);
       setError('');
@@ -148,19 +234,18 @@ function JobsContent() {
 
       const finishAndCache = (finalList: Job[], meta: any) => {
         if (typeof window === 'undefined') return;
-        try {
-          sessionStorage.setItem(cacheKey, JSON.stringify({ data: finalList, meta }));
-        } catch (e) {
-          console.error('Failed to save search cache', e);
-        }
-        finalList.forEach((job: Job) => {
-          const url = job.url || job.sourceUrl;
+        const normalizedList = finalList.map(normalizeJobWithEligibility);
+        normalizedList.forEach((job: Job) => {
+          const url = job.applyUrl || job.url || job.sourceUrl;
           if (url && (job.description || job.requirements)) {
             try {
-              localStorage.setItem(`jd_${url}`, JSON.stringify({
-                description: job.description || '',
-                requirements: job.requirements || '',
-              }));
+              localStorage.setItem(
+                `jd_${url}`,
+                JSON.stringify({
+                  description: job.description || '',
+                  requirements: job.requirements || '',
+                }),
+              );
             } catch {
               const keysToRemove: string[] = [];
               for (let i = 0; i < localStorage.length; i++) {
@@ -173,11 +258,43 @@ function JobsContent() {
         });
       };
 
+      // Primary path when using Visa / India Remote tabs: Next.js /api/jobs/visa-search
       const runStandardFetch = async () => {
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
         try {
+          const visaParams = new URLSearchParams();
+          if (query) visaParams.set('query', query);
+          if (country) visaParams.set('country', country);
+          visaParams.set('eligibility', activeEligibility);
+          if (activeUnspecified) visaParams.set('includeUnspecified', 'true');
+          visaParams.set('limit', '40');
+
+          const visaResponse = await fetch(`/api/jobs/visa-search?${visaParams.toString()}`, {
+            signal: controller.signal,
+          });
+          if (visaResponse.ok) {
+            const visaPayload = await visaResponse.json();
+            if (visaPayload.success && Array.isArray(visaPayload.data)) {
+              const normalized = visaPayload.data.map(normalizeJobWithEligibility);
+              setVisaFinderCounts(visaPayload.counts || null);
+              if (normalized.length > 0 || visaPayload.counts) {
+                setJobs(normalized);
+                finishAndCache(normalized, visaPayload.meta);
+                setAiSearchInfo({
+                  originalQuery: query,
+                  enrichedQuery: visaPayload.queriesExecuted?.[0],
+                  queries: visaPayload.queriesExecuted,
+                });
+                setPage(1);
+                setTotalPages(1);
+                return;
+              }
+            }
+          }
+
+          // Fallback to NestJS backend REST API if public ATS finder yielded no results
           const response = await fetch(`${API_BASE}/jobs?${params.toString()}`, {
             signal: controller.signal,
           });
@@ -190,8 +307,14 @@ function JobsContent() {
           }
 
           if (result.data && Array.isArray(result.data)) {
-            setJobs(result.data);
-            finishAndCache(result.data, result.meta);
+            const normalized = result.data.map(normalizeJobWithEligibility).filter((j: Job) => {
+              if (j.eligibilityStatus === 'REJECTED') return false;
+              if (activeEligibility === 'sponsorship_confirmed') return j.eligibilityStatus === 'SPONSORSHIP_CONFIRMED';
+              if (activeEligibility === 'india_remote') return j.eligibilityStatus === 'INDIA_REMOTE';
+              return activeUnspecified || j.eligibilityStatus !== 'SPONSORSHIP_UNSPECIFIED';
+            });
+            setJobs(normalized);
+            finishAndCache(normalized, result.meta);
             setAiSearchInfo(result.meta?.intent || null);
             setPage(result.meta?.page || pg);
             setTotalPages(result.meta?.totalPages || 1);
@@ -210,82 +333,9 @@ function JobsContent() {
         }
       };
 
-      // Use live SSE incremental streaming on page 1 when EventSource is available for ~2-4s first jobs
-      if (pg === 1 && typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
-        const es = new EventSource(`${API_BASE}/jobs/stream?${params.toString()}`);
-        eventSourceRef.current = es;
-        setIsStreaming(true);
-        const aggregated: Job[] = [];
-        const seenKeys = new Set<string>();
-        let receivedAnyData = false;
-
-        es.onmessage = (event) => {
-          try {
-            const payload = JSON.parse(event.data);
-            if (payload.meta?.intent) {
-              setAiSearchInfo(payload.meta.intent);
-            }
-            const batch: Job[] = Array.isArray(payload.data) ? payload.data : [];
-            if (batch.length > 0) {
-              receivedAnyData = true;
-              for (const j of batch) {
-                const comp = typeof j.company === 'string' ? j.company : j.company?.name || '';
-                const dedupeKey = `${j.url || ''}::${comp}::${j.title}`;
-                if (!seenKeys.has(dedupeKey)) {
-                  seenKeys.add(dedupeKey);
-                  aggregated.push(j);
-                }
-              }
-              const sorted = [...aggregated].sort(
-                (a, b) => (b.semanticMatch || 0) - (a.semanticMatch || 0),
-              );
-              setJobs(sorted);
-              setLoading(false);
-            }
-
-            if (payload.done || payload.meta?.completed) {
-              es.close();
-              if (eventSourceRef.current === es) {
-                eventSourceRef.current = null;
-              }
-              setIsStreaming(false);
-              if (aggregated.length === 0) {
-                // Fall back to standard /jobs (includes DB fallback + full query)
-                void runStandardFetch();
-              } else {
-                setLoading(false);
-                finishAndCache(
-                  [...aggregated].sort((a, b) => (b.semanticMatch || 0) - (a.semanticMatch || 0)),
-                  payload.meta,
-                );
-                setPage(1);
-                setTotalPages(Math.max(1, Math.ceil(aggregated.length / 20)));
-              }
-            }
-          } catch {
-            // ignore malformed frame
-          }
-        };
-
-        es.onerror = () => {
-          es.close();
-          if (eventSourceRef.current === es) {
-            eventSourceRef.current = null;
-          }
-          setIsStreaming(false);
-          if (!receivedAnyData) {
-            void runStandardFetch();
-          } else {
-            setLoading(false);
-            finishAndCache(aggregated, { intent: aiSearchInfo });
-          }
-        };
-        return;
-      }
-
       await runStandardFetch();
     },
-    [],
+    [eligibilityTab, includeUnspecified, normalizeJobWithEligibility],
   );
 
   const [savedJobKeys, setSavedJobKeys] = useState<Set<string>>(new Set());
@@ -332,8 +382,8 @@ function JobsContent() {
       country: job.country,
       description: job.description || `${job.title} at ${compName}`,
       requirements: job.requirements || '',
-      sourceUrl: job.url || job.sourceUrl || '',
-      applyUrl: job.url || job.sourceUrl || '',
+      sourceUrl: job.sourceUrl || job.applyUrl || job.url || '',
+      applyUrl: job.applyUrl || job.url || job.sourceUrl || '',
       status: statusOverride,
       notes: `${statusOverride === 'APPLIED' ? 'Applied' : 'Tracked'} from search (${job.title} at ${compName})`,
     });
@@ -356,8 +406,10 @@ function JobsContent() {
     const country = searchParams.get('country') || '';
     const remote = searchParams.get('remote') || '';
     const visa = searchParams.get('visaSponsorship') || '';
+    const elig = (searchParams.get('eligibility') as any) || 'all_eligible';
+    const unspecified = searchParams.get('includeUnspecified') === 'true';
     const pg = Number(searchParams.get('page')) || 1;
-    fetchJobs(query, pg, country, remote, visa, false);
+    fetchJobs(query, pg, country, remote, visa, false, elig, unspecified);
 
     return () => {
       if (eventSourceRef.current) {
@@ -369,10 +421,125 @@ function JobsContent() {
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  function handleSearch(newQuery = searchQuery, newPage = 1) {
-    updateUrl(newQuery, newPage, countryFilter, remoteFilter, visaFilter);
-    fetchJobs(newQuery, newPage, countryFilter, remoteFilter, visaFilter, true);
+  function handleSearch(
+    newQuery = searchQuery,
+    newPage = 1,
+    overrides?: {
+      country?: string;
+      eligibility?: 'all_eligible' | 'sponsorship_confirmed' | 'india_remote';
+      includeUnspecified?: boolean;
+    },
+  ) {
+    const nextCountry = overrides?.country ?? countryFilter;
+    const nextElig = overrides?.eligibility ?? eligibilityTab;
+    const nextUnspecified = overrides?.includeUnspecified ?? includeUnspecified;
+    updateUrl(newQuery, newPage, nextCountry, remoteFilter, visaFilter, nextElig, nextUnspecified);
+    fetchJobs(newQuery, newPage, nextCountry, remoteFilter, visaFilter, true, nextElig, nextUnspecified);
   }
+
+  const runDirectCrawl = useCallback(
+    async (overrides?: {
+      mode?: 'orgs' | 'country';
+      remoteOnly?: boolean;
+      countries?: DirectCountryHub[];
+    }) => {
+      const activeMode = overrides?.mode ?? directMode;
+      const activeRemoteOnly = overrides?.remoteOnly ?? directRemoteOnly;
+      const activeCountries = overrides?.countries ?? directCountries;
+      const orgList = directOrgsText
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      setLoading(true);
+      setError('');
+      setJobs([]);
+      setDirectStats(null);
+      setDirectBlockedInputs([]);
+
+      try {
+        const res = await fetch('/api/jobs/crawl-direct', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: activeMode,
+            orgs: activeMode === 'orgs' ? orgList : [],
+            countries: activeMode === 'country' ? activeCountries : [],
+            keywords: searchQuery.trim(),
+            remoteOnly: activeRemoteOnly,
+            limit: 60,
+          }),
+        });
+        const payload = await res.json();
+        if (!res.ok || !payload.success) {
+          throw new Error(payload.error || 'Direct career crawler failed.');
+        }
+
+        const verifiedList = (payload.data || []) as VerifiedDirectJob[];
+        const mappedJobs: Job[] = verifiedList.map((vj) => ({
+          id: vj.id,
+          title: vj.title,
+          companyName: vj.companyName,
+          description: vj.descriptionPlain,
+          location:
+            vj.secondaryLocations.length > 0
+              ? `${vj.location} (+${vj.secondaryLocations.slice(0, 2).join(', ')})`
+              : vj.location,
+          remote: vj.remote,
+          workMode: vj.workplaceType,
+          workplaceType: vj.workplaceType,
+          secondaryLocations: vj.secondaryLocations,
+          compensation: vj.compensation,
+          atsProvider: vj.atsProvider.toUpperCase(),
+          sourceUrl: vj.sourceUrl,
+          applyUrl: vj.applyUrl,
+          postedAt: vj.postedAt,
+          discoveredVia: vj.discoveredVia,
+          directVerification: vj.verification,
+          eligibilityStatus:
+            vj.verification.status === 'EXPLICIT_SPONSORSHIP' ||
+            vj.verification.status === 'EXPLICIT_RELOCATION_ONLY'
+              ? 'SPONSORSHIP_CONFIRMED'
+              : vj.verification.status === 'FULLY_REMOTE_ELIGIBLE'
+                ? 'INDIA_REMOTE'
+                : 'SPONSORSHIP_UNSPECIFIED',
+          sponsorshipEvidence: vj.verification.matchedSnippets[0] || null,
+          matchedSchemes: vj.verification.matchedSchemes,
+          isAutoApplyEligible:
+            vj.verification.hasExplicitSponsorship || vj.verification.isFullyRemoteEligible,
+          stackOverlapPercent: vj.stackOverlapPercent,
+        }));
+
+        if (typeof window !== 'undefined') {
+          for (const mapped of mappedJobs) {
+            const url = mapped.applyUrl || mapped.sourceUrl;
+            if (url && mapped.description) {
+              try {
+                localStorage.setItem(
+                  `jd_${url}`,
+                  JSON.stringify({ description: mapped.description, requirements: '' }),
+                );
+              } catch {
+                // ignore storage quota overflow
+              }
+            }
+          }
+        }
+
+        setDirectStats(payload.counts || null);
+        setDirectBlockedInputs(payload.blockedInputs || []);
+        setDirectOrgsCount(Array.isArray(payload.orgsQueried) ? payload.orgsQueried.length : 0);
+        setJobs(mappedJobs);
+        setPage(1);
+        setTotalPages(1);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to crawl official ATS endpoints.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [directMode, directRemoteOnly, directCountries, directOrgsText, searchQuery],
+  );
 
   function formatSalary(job: Job) {
     if (job?.salaryMin == null && job?.salaryMax == null) {
@@ -385,12 +552,182 @@ function JobsContent() {
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div>
-        <h1 className="text-2xl font-bold text-gray-900">Search Jobs</h1>
-        <p className="text-gray-500 mt-1">Find international jobs with visa sponsorship</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">Search Jobs</h1>
+          <p className="text-gray-500 mt-1">Find international jobs with verified visa sponsorship &amp; remote eligibility</p>
+        </div>
+
+        <div className="inline-flex rounded-xl border border-gray-200 bg-white p-1 shadow-2xs">
+          <button
+            type="button"
+            onClick={() => setSearchEngineMode('visa_finder')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+              searchEngineMode === 'visa_finder'
+                ? 'bg-primary-600 text-white shadow-2xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            Visa &amp; India Remote Finder
+          </button>
+          <button
+            type="button"
+            onClick={() => setSearchEngineMode('direct_crawler')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${
+              searchEngineMode === 'direct_crawler'
+                ? 'bg-slate-900 text-white shadow-2xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            Direct Career &amp; ATS Crawler
+          </button>
+        </div>
       </div>
 
-      {aiSearchInfo && (
+      {searchEngineMode === 'direct_crawler' && (
+        <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-2xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2" role="tablist" aria-label="Direct Crawler Mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={directMode === 'orgs'}
+                onClick={() => setDirectMode('orgs')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                  directMode === 'orgs'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                My Org List
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={directMode === 'country'}
+                onClick={() => setDirectMode('country')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                  directMode === 'country'
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                Country-Wise Search
+              </button>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-gray-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={directRemoteOnly}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setDirectRemoteOnly(next);
+                  if (jobs.length > 0) {
+                    runDirectCrawl({ remoteOnly: next });
+                  }
+                }}
+                className="w-4 h-4 rounded border-gray-300 text-slate-900 focus:ring-slate-900"
+              />
+              <span>100% Remote Only</span>
+            </label>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-[1fr,auto]">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Role keyword filter (optional, e.g. Senior AI Engineer, Backend, React)..."
+                className="w-full pl-9 pr-4 py-2 rounded-lg border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => runDirectCrawl()}
+              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Building2 className="w-4 h-4" />}
+              Crawl Official ATS Boards
+            </button>
+          </div>
+
+          {directMode === 'orgs' ? (
+            <div>
+              <label className="block text-xs font-semibold text-gray-700 mb-1.5">
+                Target Company Domains or Official ATS Board URLs (one per line or comma-separated)
+              </label>
+              <textarea
+                rows={3}
+                value={directOrgsText}
+                onChange={(e) => setDirectOrgsText(e.target.value)}
+                placeholder="e.g. bliro.io, https://boards.greenhouse.io/adyen, https://jobs.ashbyhq.com/linear"
+                className="w-full rounded-lg border border-gray-200 p-2.5 text-xs font-mono text-gray-700 focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
+              />
+              <p className="text-[11px] text-gray-500 mt-1">
+                Directly queries Ashby, Greenhouse, and Lever official APIs. Domains automatically crawl <code>/careers</code> and <code>/jobs</code> for outbound ATS links. Third-party aggregators are ignored.
+              </p>
+            </div>
+          ) : (
+            <div>
+              <span className="block text-xs font-semibold text-gray-700 mb-2">
+                Target Countries (Multi-Select)
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {DIRECT_COUNTRY_HUBS.map((hub) => {
+                  const selected = directCountries.includes(hub);
+                  return (
+                    <button
+                      key={hub}
+                      type="button"
+                      onClick={() =>
+                        setDirectCountries((prev) =>
+                          prev.includes(hub)
+                            ? prev.filter((c) => c !== hub)
+                            : [...prev, hub],
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-all ${
+                        selected
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {hub}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {directBlockedInputs.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              Skipped blocked third-party aggregator inputs: {directBlockedInputs.join(', ')}
+            </div>
+          )}
+
+          {directStats && (
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-gray-100 text-xs text-gray-600">
+              <span className="font-semibold text-gray-900">{directOrgsCount} official boards verified</span>
+              <span>· 100% Remote: <strong className="text-sky-700">{directStats.fullyRemoteEligible}</strong></span>
+              <span>· Explicit Visa Sponsorship: <strong className="text-emerald-700">{directStats.explicitSponsorship}</strong></span>
+              <span>· Relocation Only: <strong className="text-amber-700">{directStats.explicitRelocationOnly}</strong></span>
+              <span>· Not Mentioned: <strong>{directStats.notMentioned}</strong></span>
+              <span>· Rejected (Timezone / No Sponsor): <strong className="text-rose-700">{directStats.rejected}</strong></span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {searchEngineMode === 'visa_finder' && (
+        <>
+          {aiSearchInfo && (
         <div className="bg-slate-50 rounded-xl border border-slate-200 p-4">
           <h2 className="text-sm font-semibold text-slate-900">AI Search insights</h2>
           <p className="text-sm text-slate-600 mt-2">
@@ -462,36 +799,24 @@ function JobsContent() {
 
           <div className="grid gap-3 md:grid-cols-3">
             <select
+              aria-label="Target Country"
               value={countryFilter}
-              onChange={(e) => setCountryFilter(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCountryFilter(next);
+                handleSearch(searchQuery, 1, { country: next });
+              }}
               className="w-full rounded-lg border border-gray-200 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
             >
-              <option value="">All countries &amp; hubs</option>
-              <option value="Worldwide">🌍 Worldwide / Relocation</option>
-              <option value="Europe">🇪🇺 Europe</option>
-              <option value="EMEA">🌐 EMEA</option>
-              <option value="APAC">🌏 APAC</option>
-              <option value="DACH">🇩🇪 DACH</option>
-              <option value="United States">🇺🇸 United States</option>
-              <option value="United Kingdom">🇬🇧 United Kingdom</option>
+              <option value="">All Eligible Hubs (Global)</option>
               <option value="Germany">🇩🇪 Germany</option>
-              <option value="Canada">🇨🇦 Canada</option>
-              <option value="Australia">🇦🇺 Australia</option>
               <option value="Netherlands">🇳🇱 Netherlands</option>
+              <option value="UK">🇬🇧 UK</option>
               <option value="Ireland">🇮🇪 Ireland</option>
-              <option value="Switzerland">🇨🇭 Switzerland</option>
+              <option value="Canada">🇨🇦 Canada</option>
               <option value="Singapore">🇸🇬 Singapore</option>
-              <option value="Japan">🇯🇵 Japan</option>
-              <option value="UAE">🇦🇪 UAE</option>
-              <option value="New Zealand">🇳🇿 New Zealand</option>
-              <option value="France">🇫🇷 France</option>
-              <option value="Sweden">🇸🇪 Sweden</option>
-              <option value="Norway">🇳🇴 Norway</option>
-              <option value="India">🇮🇳 India</option>
-              <option value="Poland">🇵🇱 Poland</option>
-              <option value="Spain">🇪🇸 Spain</option>
-              <option value="Denmark">🇩🇰 Denmark</option>
-              <option value="Finland">🇫🇮 Finland</option>
+              <option value="USA">🇺🇸 USA</option>
+              <option value="India Remote">🇮🇳 India Remote / Worldwide</option>
             </select>
             <select
               value={remoteFilter}
@@ -544,7 +869,79 @@ function JobsContent() {
             ))}
           </div>
         </div>
-      </div>
+
+        {/* Eligibility Filter Tabs + Unspecified Toggle */}
+        <div className="mt-3 pt-3 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Eligibility Filters">
+            {[
+              {
+                id: 'all_eligible' as const,
+                label: 'All Eligible',
+                count: visaFinderCounts?.allEligible,
+              },
+              {
+                id: 'sponsorship_confirmed' as const,
+                label: 'Visa Sponsorship Confirmed',
+                count: visaFinderCounts?.sponsorshipConfirmed,
+              },
+              {
+                id: 'india_remote' as const,
+                label: 'Remote from India',
+                count: visaFinderCounts?.indiaRemote,
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={eligibilityTab === tab.id}
+                onClick={() => {
+                  setEligibilityTab(tab.id);
+                  handleSearch(searchQuery, 1, { eligibility: tab.id });
+                }}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-all flex items-center gap-1.5 ${
+                  eligibilityTab === tab.id
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
+                    : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                <span>{tab.label}</span>
+                {tab.count !== undefined && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                      eligibilityTab === tab.id ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-600'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs text-gray-600 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeUnspecified}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setIncludeUnspecified(checked);
+                handleSearch(searchQuery, 1, { includeUnspecified: checked });
+              }}
+              className="w-3.5 h-3.5 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+              <span>
+                Include Sponsorship Unspecified
+                {visaFinderCounts?.sponsorshipUnspecified !== undefined
+                  ? ` (${visaFinderCounts.sponsorshipUnspecified})`
+                  : ''}{' '}
+                <span className="text-[11px] text-amber-700 font-medium">(Excluded from Auto-Apply)</span>
+              </span>
+            </label>
+          </div>
+        </div>
+        </>
+      )}
 
       {loading && (
         <div className="rounded-xl border border-gray-100 bg-white p-6 text-center text-gray-500">
@@ -601,7 +998,13 @@ function JobsContent() {
                 setCountryFilter('');
                 setRemoteFilter('');
                 setVisaFilter('');
-                handleSearch('', 1);
+                setEligibilityTab('all_eligible');
+                setIncludeUnspecified(false);
+                handleSearch('', 1, {
+                  country: '',
+                  eligibility: 'all_eligible',
+                  includeUnspecified: false,
+                });
               }}
               className="text-sm font-medium text-primary-600 hover:text-primary-800 transition-colors"
             >
@@ -613,52 +1016,112 @@ function JobsContent() {
 
       <div className="space-y-3">
         {jobs.map((job, index) => {
-          const companyName = typeof job.company === 'string' ? job.company : (job.company?.name || 'Unknown Company');
-          const jobKey = job.id || job.url || job.sourceUrl || `job-${index}`;
+          const companyName =
+            job.companyName ||
+            (typeof job.company === 'string' ? job.company : job.company?.name || 'Unknown Company');
+          const jobUrl = job.applyUrl || job.url || job.sourceUrl || '';
+          const jobKey = job.id || jobUrl || `job-${index}`;
+          const eligStatus = job.eligibilityStatus || 'SPONSORSHIP_UNSPECIFIED';
+          const autoApplyAllowed = job.isAutoApplyEligible ?? (eligStatus === 'SPONSORSHIP_CONFIRMED' || eligStatus === 'INDIA_REMOTE');
           return (
             <div key={jobKey} className="bg-white rounded-xl p-5 border border-gray-100 hover:shadow-md transition-all">
               <div className="flex items-start justify-between gap-4">
-                <div className="flex gap-4 flex-1">
-                  <div className="w-12 h-12 bg-gradient-to-br from-primary-100 to-primary-200 rounded-lg flex items-center justify-center text-primary-700 font-bold text-lg uppercase">
+                <div className="flex gap-4 flex-1 min-w-0">
+                  <div className="w-12 h-12 bg-gradient-to-br from-primary-100 to-primary-200 rounded-lg flex items-center justify-center text-primary-700 font-bold text-lg uppercase shrink-0">
                     {companyName.charAt(0) || 'C'}
                   </div>
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <h3 className="font-semibold text-gray-900">{job.title}</h3>
-                    <p className="text-sm text-gray-500">{companyName} · {job.location || job.country || 'Unknown location'}</p>
-                    <div className="flex items-center gap-3 mt-2 flex-wrap">
+                    <p className="text-sm text-gray-500">
+                      {companyName} · {job.location || job.country || 'Unknown location'}
+                      {job.atsProvider ? ` · ${job.atsProvider}` : ''}
+                    </p>
+                    <div className="flex items-center gap-2.5 mt-2 flex-wrap">
                       {(job.salaryMin != null || job.salaryMax != null) && (
                         <span className="text-sm font-medium text-gray-700">{formatSalary(job)}</span>
+                      )}
+                      {job.compensation && (
+                        <span className="text-xs bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full font-medium">
+                          {job.compensation}
+                        </span>
+                      )}
+                      {job.workplaceType && (
+                        <span className="text-xs bg-gray-100 text-gray-700 px-2 py-0.5 rounded-full">
+                          {job.workplaceType}
+                        </span>
                       )}
                       {job.type && (
                         <span className="text-xs bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full">{job.type}</span>
                       )}
-                      {(job.visaRelocationSignal || (job.visa?.status && job.visa.status !== 'NO_SPONSORSHIP')) && (
-                        <span
-                          className={`text-xs px-2 py-0.5 rounded-full font-medium flex items-center gap-1 ${
-                            job.visaRelocationSignal === 'No Sponsorship' ||
-                            job.visa?.status === 'NOT_SUPPORTED'
-                              ? 'bg-gray-100 text-gray-600'
-                              : job.visaRelocationSignal === 'Check JD' ||
-                                  job.visa?.status === 'UNCLEAR'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-green-100 text-green-700'
-                          }`}
-                        >
-                          <Globe className="w-3 h-3" />{' '}
-                          {job.visaRelocationSignal ||
-                            (job.visa?.status === 'CONFIRMED'
-                              ? `Visa: ${Array.isArray(job.visa.type) ? job.visa.type.join(', ') : job.visa.type || 'Sponsored'}`
-                              : `Visa: ${job.visa?.status}`)}
-                        </span>
+                      {job.directVerification ? (
+                        <>
+                          {job.directVerification.isFullyRemoteEligible && (
+                            <span className="text-xs bg-sky-100 text-sky-800 border border-sky-200 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1">
+                              <Globe className="w-3 h-3" /> 100% Remote
+                            </span>
+                          )}
+                          {job.directVerification.hasExplicitSponsorship && (
+                            <span className="text-xs bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1">
+                              <CheckCircle className="w-3 h-3" /> Explicit Visa Sponsorship
+                            </span>
+                          )}
+                          {job.directVerification.status === 'EXPLICIT_RELOCATION_ONLY' && (
+                            <span className="text-xs bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1">
+                              Relocation Mentioned
+                            </span>
+                          )}
+                          {job.directVerification.status === 'NOT_MENTIONED' && (
+                            <span className="text-xs bg-gray-100 text-gray-700 border border-gray-200 px-2.5 py-0.5 rounded-full font-medium">
+                              Not Mentioned
+                            </span>
+                          )}
+                          {job.directVerification.sourceUrl && (
+                            <a
+                              href={job.directVerification.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs text-primary-700 hover:underline flex items-center gap-1 font-medium"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              {(() => {
+                                try {
+                                  return new URL(job.directVerification.sourceUrl).hostname;
+                                } catch {
+                                  return 'Official Source';
+                                }
+                              })()}
+                            </a>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {eligStatus === 'SPONSORSHIP_CONFIRMED' && (
+                            <span className="text-xs bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1">
+                              <Globe className="w-3 h-3" /> Visa Sponsorship Confirmed
+                              {job.matchedSchemes && job.matchedSchemes.length > 0
+                                ? ` (${job.matchedSchemes.slice(0, 2).join(', ')})`
+                                : ''}
+                            </span>
+                          )}
+                          {eligStatus === 'INDIA_REMOTE' && (
+                            <span className="text-xs bg-sky-100 text-sky-800 border border-sky-200 px-2.5 py-0.5 rounded-full font-semibold flex items-center gap-1">
+                              <Globe className="w-3 h-3" /> India Remote
+                              {job.matchedSchemes && job.matchedSchemes.length > 0
+                                ? ` (${job.matchedSchemes[0]})`
+                                : ''}
+                            </span>
+                          )}
+                          {eligStatus === 'SPONSORSHIP_UNSPECIFIED' && (
+                            <span className="text-xs bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full font-medium flex items-center gap-1">
+                              Sponsorship Unspecified · Excluded from Auto-Apply
+                            </span>
+                          )}
+                        </>
                       )}
-                      {!job.visa && !job.visaRelocationSignal && job.visaSponsorship && job.visaSponsorship !== 'DOES_NOT_SPONSOR' && (
-                        <span className="text-xs bg-green-100 text-green-700 px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
-                          <Globe className="w-3 h-3" /> Visa Sponsorship
-                        </span>
-                      )}
-                      {job.semanticMatch !== undefined && job.semanticMatch > 0 && (
+                      {((job.stackOverlapPercent !== undefined && job.stackOverlapPercent > 0) ||
+                        (job.semanticMatch !== undefined && job.semanticMatch > 0)) && (
                         <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
-                          Match: {job.semanticMatch}%
+                          Stack Overlap: {job.stackOverlapPercent ?? job.semanticMatch}%
                         </span>
                       )}
                       {job.postedAt && (
@@ -667,24 +1130,45 @@ function JobsContent() {
                         </span>
                       )}
                     </div>
+
+                    {job.directVerification && job.directVerification.matchedSnippets.length > 0 ? (
+                      <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 space-y-1">
+                        {job.directVerification.matchedSnippets.map((snippet, idx) => (
+                          <div key={idx} className="flex items-start gap-2">
+                            <Quote className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                            <span className="leading-relaxed">
+                              <strong className="font-semibold text-slate-900">Verified Snippet:</strong>{' '}
+                              &ldquo;{snippet}&rdquo;
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : job.sponsorshipEvidence ? (
+                      <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700 flex items-start gap-2">
+                        <Quote className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                        <span className="leading-relaxed">
+                          <strong className="font-semibold text-slate-900">Sponsorship Evidence:</strong>{' '}
+                          &ldquo;{job.sponsorshipEvidence}&rdquo;
+                        </span>
+                      </div>
+                    ) : null}
                   </div>
                 </div>
-                <div className="flex flex-col items-end gap-2">
+                <div className="flex flex-col items-end gap-2 shrink-0">
                   <div className="text-xs font-semibold uppercase tracking-wide text-primary-600">
                     {job.remote ? 'Remote' : 'Onsite'}
                   </div>
                   <div className="flex items-center gap-2.5 mt-1">
                     <Link
-                      href={`/resume-builder?${job.id ? `jobId=${encodeURIComponent(job.id)}&` : ''}jobTitle=${encodeURIComponent(job.title || '')}&jobCompany=${encodeURIComponent(companyName)}&jobUrl=${encodeURIComponent(job.url || job.sourceUrl || '')}&autoGenerate=true`}
+                      href={`/resume-builder?${job.id ? `jobId=${encodeURIComponent(job.id)}&` : ''}jobTitle=${encodeURIComponent(job.title || '')}&jobCompany=${encodeURIComponent(companyName)}&jobUrl=${encodeURIComponent(jobUrl)}&autoGenerate=true`}
                       onClick={() => {
-                        const targetUrl = job.url || job.sourceUrl || '';
                         sessionStorage.setItem('tempJobDescription', job.description || '');
                         sessionStorage.setItem('tempJobRequirements', job.requirements || '');
                         sessionStorage.setItem('tempJobTitle', job.title || '');
                         sessionStorage.setItem('tempJobCompany', companyName);
-                        if (targetUrl) {
+                        if (jobUrl) {
                           try {
-                            localStorage.setItem(`jd_${targetUrl}`, JSON.stringify({
+                            localStorage.setItem(`jd_${jobUrl}`, JSON.stringify({
                               description: job.description || '',
                               requirements: job.requirements || '',
                               title: job.title,
@@ -724,6 +1208,7 @@ function JobsContent() {
                     </button>
                     <button
                       type="button"
+                      disabled={!autoApplyAllowed}
                       onClick={() =>
                         setAutoApplyTarget({
                           id: job.id,
@@ -733,17 +1218,25 @@ function JobsContent() {
                           country: job.country,
                           description: job.description,
                           requirements: job.requirements,
-                          applyUrl: job.url || job.sourceUrl,
+                          applyUrl: jobUrl,
                         })
                       }
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 hover:border-emerald-300 transition-all shadow-2xs"
-                      title="Extract ATS form fields and prepare AI answers"
+                      className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-all shadow-2xs ${
+                        autoApplyAllowed
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 hover:border-emerald-300'
+                          : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
+                      }`}
+                      title={
+                        autoApplyAllowed
+                          ? 'Extract ATS form fields and prepare AI answers'
+                          : 'Excluded from Auto-Apply because sponsorship is unspecified'
+                      }
                     >
                       <Zap className="w-3.5 h-3.5" />
                       Auto-Apply
                     </button>
                     <a
-                      href={job.url || job.sourceUrl || '#'}
+                      href={jobUrl || '#'}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={() => {

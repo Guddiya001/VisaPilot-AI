@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useReducer, useEffect, useCallback, type ReactNode } from 'react';
 import {
   applyResumeLocalization,
+  repairResumeDataStrings,
   type SupportedResumeCountry,
   type ResumePageBudget,
 } from './locales/resume_locales';
@@ -21,6 +22,7 @@ import {
   BACKEND_HEAVY_RESUME_DATA,
   AI_VERSION_RESUME_DATA,
   FDE_VERSION_RESUME_DATA,
+  FULLSTACK_REACT_PYTHON_RESUME_DATA,
   EMPTY_RESUME_DATA,
   generateId,
 } from './types';
@@ -133,7 +135,7 @@ type ResumeAction =
 function resumeReducer(state: ResumeData, action: ResumeAction): ResumeData {
   switch (action.type) {
     case 'SET_ALL':
-      return { ...action.payload };
+      return repairResumeDataStrings({ ...action.payload });
 
     case 'SET_BASICS':
       return { ...state, basics: { ...state.basics, ...action.payload } };
@@ -413,34 +415,68 @@ function resumeReducer(state: ResumeData, action: ResumeAction): ResumeData {
     // ─── Full Resume Generation ───
     case 'GENERATE_FULL_RESUME': {
       const generated = action.payload.resumeData;
+      const nextMeta = { ...(generated.metadata || {}) };
+      delete nextMeta.targetCompany;
+      delete nextMeta.companyName;
+      delete nextMeta.targetRole;
+      const jdaCompany = String(action.payload.jdAnalysis?.companyName || '').trim();
+      if (jdaCompany && !/^(company|target company|unspecified)$/i.test(jdaCompany)) {
+        nextMeta.targetCompany = jdaCompany;
+      }
+      if (action.payload.jdAnalysis?.jobTitle) {
+        nextMeta.targetRole = String(action.payload.jdAnalysis.jobTitle).trim();
+      }
       // Replace cover letter paragraphs from the pipeline's cover letter text
       const coverParagraphs = action.payload.coverLetter
         ? action.payload.coverLetter.split('\n\n').filter(Boolean)
         : state.coverLetter.paragraphs;
-      return {
+      return repairResumeDataStrings({
         ...generated,
+        metadata: nextMeta,
         coverLetter: { paragraphs: coverParagraphs },
-      };
+      });
     }
 
     // ─── Bulk & Presets ───
-    case 'LOAD_SAMPLE':
-      return JSON.parse(JSON.stringify(SAMPLE_RESUME_DATA));
+    case 'LOAD_SAMPLE': {
+      const fresh = JSON.parse(JSON.stringify(SAMPLE_RESUME_DATA)) as ResumeData;
+      if (fresh.metadata) {
+        delete fresh.metadata.targetCompany;
+        delete fresh.metadata.companyName;
+        delete fresh.metadata.targetRole;
+      }
+      return fresh;
+    }
 
     case 'LOAD_PRESET': {
+      let chosen: ResumeData;
       switch (action.payload) {
         case 'frontend':
-          return JSON.parse(JSON.stringify(FRONTEND_HEAVY_RESUME_DATA));
+          chosen = JSON.parse(JSON.stringify(FRONTEND_HEAVY_RESUME_DATA));
+          break;
         case 'backend':
-          return JSON.parse(JSON.stringify(BACKEND_HEAVY_RESUME_DATA));
+          chosen = JSON.parse(JSON.stringify(BACKEND_HEAVY_RESUME_DATA));
+          break;
         case 'ai':
-          return JSON.parse(JSON.stringify(AI_VERSION_RESUME_DATA));
+          chosen = JSON.parse(JSON.stringify(AI_VERSION_RESUME_DATA));
+          break;
         case 'fde':
-          return JSON.parse(JSON.stringify(FDE_VERSION_RESUME_DATA));
+          chosen = JSON.parse(JSON.stringify(FDE_VERSION_RESUME_DATA));
+          break;
+        case 'fullstack':
+          chosen = JSON.parse(JSON.stringify(FULLSTACK_REACT_PYTHON_RESUME_DATA));
+          break;
         case 'master':
         default:
-          return JSON.parse(JSON.stringify(SAMPLE_RESUME_DATA));
+          chosen = JSON.parse(JSON.stringify(SAMPLE_RESUME_DATA));
+          break;
       }
+      if (chosen.metadata) {
+        delete chosen.metadata.targetCompany;
+        delete chosen.metadata.companyName;
+        delete chosen.metadata.targetRole;
+      }
+      return chosen;
     }
 
     case 'SET_LOCALIZATION': {
@@ -486,7 +522,7 @@ export function ResumeProvider({ children }: { children: ReactNode }) {
           const parsed = JSON.parse(stored);
           // Only load if it matches profileVersion 2.2 and candidate profile
           if (parsed.metadata?.profileVersion === '2.2' && parsed.basics?.name === 'Ashish Kumar Singh') {
-            return { ...initial, ...parsed };
+            return repairResumeDataStrings({ ...initial, ...parsed });
           }
         }
       } catch {
@@ -526,7 +562,7 @@ export function ResumeProvider({ children }: { children: ReactNode }) {
 
   const [activePreset, setActivePreset] = React.useState<ResumePresetId>(() => {
     const versionType = data.metadata?.versionType as ResumePresetId | undefined;
-    if (versionType && ['frontend', 'backend', 'ai', 'fde', 'master'].includes(versionType)) {
+    if (versionType && ['frontend', 'backend', 'ai', 'fde', 'fullstack', 'master'].includes(versionType)) {
       return versionType;
     }
     return 'master';

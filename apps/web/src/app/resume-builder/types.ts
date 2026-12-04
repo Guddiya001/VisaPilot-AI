@@ -118,7 +118,7 @@ export interface InterviewProbability {
   expectedTimeline: string;  // e.g. '2-4 weeks'
 }
 
-export type ResumeStrategy = 'A' | 'B' | 'C' | 'D' | 'E'; // A=Backend, B=AI Platform, C=Frontend-Heavy, D=SRE & Cloud Platform, E=Forward Deployed Engineer
+export type ResumeStrategy = 'A' | 'B' | 'C' | 'D' | 'E' | 'F'; // A=Backend, B=AI Platform, C=Frontend-Heavy, D=SRE & Cloud Platform, E=Forward Deployed Engineer, F=Full Stack (React + Python)
 
 export type FinalDecision =
   | 'APPLY_TODAY'
@@ -1782,8 +1782,137 @@ export const FDE_VERSION_RESUME_DATA: ResumeData = {
   },
 };
 
+// ─── Specialized ATS Resume Version 5: Full Stack (ReactJS + Python) ────
+export const FULLSTACK_REACT_PYTHON_RESUME_DATA: ResumeData = {
+  basics: {
+    name: "Ashish Kumar Singh",
+    title: "Senior Full Stack Engineer (React.js & Python)",
+    email: "ashish.singh.careers@gmail.com",
+    phone: "+91 7982169443",
+    location: "Noida, India",
+    linkedin: "https://www.linkedin.com/in/ashish-kumar-singh1986",
+    github: "https://github.com/guddiya001",
+    portfolio: "https://ashishkumarsingh.vercel.app",
+    summary:
+      "Senior Full Stack Engineer with 10+ years of experience building React.js, Next.js, and TypeScript web applications paired with Python (FastAPI, Django, Flask), PostgreSQL, and AWS backend services across healthcare, consumer banking, and retail e-commerce. Proven track record shipping micro-frontends with Webpack Module Federation and APIs handling 15M+ daily requests while lowering latency by 40% and maintaining 99.95% uptime.",
+    openTo: "",
+  },
+  skillsFlat: [
+    "Frontend Engineering: React.js (React 18/19, Hooks), Next.js (App Router, SSR, Server Components), TypeScript, JavaScript (ES6+), Redux Toolkit, TanStack Query, Webpack Module Federation, HTML5, CSS3, Tailwind CSS, WCAG 2.1 AA, Core Web Vitals",
+    "Backend Engineering (Python): Python, FastAPI, Django, Flask, Asyncio, RESTful APIs, GraphQL, WebSockets, Celery, Pydantic, OAuth 2.0, JWT, RBAC",
+    "Databases & Caching: PostgreSQL, MySQL, MongoDB, Redis, SQLAlchemy, Alembic, Query Optimization, Schema Design",
+    "Cloud, Containers & CI/CD: AWS (ECS, EKS, Lambda, S3, RDS, SQS, CloudFront), Azure, Docker, Kubernetes, Terraform, GitHub Actions, GitLab CI, Jenkins",
+    "Testing & Observability: PyTest, Jest, React Testing Library, Cypress, Playwright, DataDog, Prometheus, Grafana, OpenTelemetry, Sentry",
+  ],
+  experience: [
+    {
+      id: "fs-exp-1",
+      role: "Senior Engineering Lead",
+      company: "Persistent Systems Ltd. — UnitedHealth Group",
+      location: "Noida, India",
+      period: "Oct 2023 – Present",
+      focus: ["Full Stack", "React", "TypeScript", "Next.js", "Python", "FastAPI", "AWS"],
+      bullets: [
+        "Architected full-stack healthcare web portals combining React 18, Next.js, TypeScript, and Webpack Module Federation micro-frontends adopted across 6+ distributed engineering teams with Python (FastAPI) backend services.",
+        "Designed and scaled asynchronous Python (FastAPI, Asyncio) RESTful APIs and background worker pipelines integrated with PostgreSQL and Redis, serving 15M+ daily requests with 40% lower endpoint latency.",
+        "Reduced client-side JavaScript bundle sizes by 35% and improved Lighthouse performance scores from 62 to 94 via route-based code splitting, TanStack Query caching, and Tailwind CSS UI component standardization.",
+        "Implemented secure end-to-end authentication and RBAC authorization across React web clients and FastAPI microservices using OAuth 2.0, JWT validation, HIPAA audit logging, and Pydantic request validation.",
+        "Built automated full-stack test suites (PyTest, Jest, React Testing Library, Cypress) and instrumented DataDog, OpenTelemetry, and Prometheus monitoring across AWS EKS workloads.",
+      ],
+      metrics: [
+        { metric: "Daily API throughput", value: "15M+ daily requests", verified: true },
+        { metric: "Latency reduction", value: "40%", verified: true },
+        { metric: "Bundle size reduction", value: "35%", verified: true },
+        { metric: "Lighthouse score", value: "62 → 94", verified: true },
+      ],
+    },
+    {
+      id: "fs-exp-2",
+      role: "Senior Software Engineer",
+      company: "LTIMindtree Ltd. — DBS Bank",
+      location: "Singapore (Remote/Onsite Support)",
+      period: "Jul 2022 – Oct 2023",
+      focus: ["Full Stack", "React", "TypeScript", "Python", "PostgreSQL", "Banking"],
+      bullets: [
+        "Developed full-stack consumer banking modules pairing React.js, TypeScript, and Redux Toolkit web interfaces with Python RESTful microservices and PostgreSQL under Monetary Authority of Singapore (MAS) regulatory standards.",
+        "Built virtualized React transaction tables and interactive financial reporting views handling 50,000+ rows with OAuth 2.0 PKCE authentication, automated session timeout guards, and WCAG accessibility controls.",
+        "Engineered asynchronous Python transaction processing workers and optimized PostgreSQL and Oracle SQL indexing and partitioning schemes, cutting reporting query latency by 30%.",
+        "Established automated unit and integration testing pipelines using Jest, React Testing Library, and PyTest, maintaining 85%+ code coverage across core banking workflows.",
+      ],
+    },
+    {
+      id: "fs-exp-3",
+      role: "Senior Software Engineer",
+      company: "Coforge Ltd. — Walmart",
+      location: "Noida, India",
+      period: "Oct 2020 – Jun 2022",
+      focus: ["Full Stack", "React", "Next.js", "Python", "Redis", "PostgreSQL"],
+      bullets: [
+        "Built customer-facing e-commerce checkout web applications and catalog workflows using React.js, Next.js, TypeScript, and Redux Toolkit supporting 25M+ daily retail shoppers with 12% lower cart abandonment.",
+        "Developed backend API services, inventory synchronization workers, and Redis multi-tier caching layers backed by PostgreSQL and MongoDB, reducing peak load on primary databases by 45%.",
+        "Automated containerized blue/green deployments with Docker, Kubernetes, and Jenkins CI/CD pipelines, maintaining 99.95% production availability alongside DataDog RUM and Sentry observability.",
+      ],
+    },
+    {
+      id: "fs-exp-4",
+      role: "Software Engineer",
+      company: "Previous Technology Organizations",
+      location: "India",
+      period: "Jan 2016 – Oct 2020",
+      focus: ["Full Stack", "React", "Python", "Django", "Flask", "PostgreSQL"],
+      bullets: [
+        "Built end-to-end full-stack web applications using Python (Django, Flask) RESTful APIs and React, JavaScript (ES6+), HTML5, and CSS3 frontends across healthcare, insurance, and SaaS products.",
+        "Designed normalized PostgreSQL and MySQL schemas, views, and reporting queries while enforcing OAuth 2.0, JWT, RBAC, and OWASP Top 10 input/XSS/CSRF protections.",
+      ],
+    },
+  ],
+  projects: [],
+  education: [
+    {
+      id: "fs-edu-1",
+      degree: "Master of Computer Application",
+      school: "Guru Gobind Singh Indraprastha University",
+      location: "India",
+      year: "2016",
+    },
+    {
+      id: "fs-edu-2",
+      degree: "Bachelor of Computer Applications (BCA)",
+      school: "UPRTO University",
+      location: "India",
+      year: "2009 – 2012",
+    },
+  ],
+  certificates: [
+    "HackerRank: Python (Advanced), JavaScript (Advanced), React (Advanced), SQL (Advanced), Problem Solving (Advanced)",
+    "Meta / Coursera: Advanced React & Front-End Development Specialization",
+    "AWS: Cloud Practitioner / Cloud-Native Architecture Specialization",
+  ],
+  achievements: [
+    "Cut primary retail database peak read load by 45% during 25M+ daily shopper events using multi-tier Redis caching and query optimization.",
+    "Standardized 50+ accessible React UI components (WCAG 2.1 AA) with shared Storybook documentation across multi-squad releases.",
+    "Delivered zero-data-loss banking audit logging and 30% faster regulatory reporting across MAS-regulated production systems.",
+  ],
+  languages: ["English – Full Professional Proficiency"],
+  coverLetter: {
+    paragraphs: [
+      "Dear Hiring Manager,",
+      "I am a Senior Full Stack Engineer with 10+ years of experience building React.js, Next.js, and TypeScript frontends alongside Python (FastAPI, Django, Flask) and PostgreSQL backend services across healthcare, consumer banking, and retail e-commerce.",
+      "Most recently at Persistent Systems supporting UnitedHealth Group, I architected Webpack Module Federation micro-frontends with React 18 across 6+ engineering teams while scaling Python/FastAPI APIs serving 15M+ daily requests on AWS EKS. Previously at LTIMindtree (DBS Bank) and Coforge (Walmart), I delivered full-stack financial and e-commerce platforms backed by PostgreSQL, Redis, Docker, and Kubernetes.",
+      "I look forward to discussing how my full-stack React and Python engineering experience aligns with your team's goals.",
+      "Kind regards,",
+      "Ashish Kumar Singh",
+    ],
+  },
+  metadata: {
+    profileVersion: "2.2",
+    versionType: "fullstack",
+    optimizationMode: "Full Stack (React.js + Python) Frontend & Backend Balance",
+  },
+};
+
 // ─── Preset Catalog ─────────────────────────────────────────────────────
-export type ResumePresetId = 'master' | 'frontend' | 'backend' | 'ai' | 'fde';
+export type ResumePresetId = 'master' | 'frontend' | 'backend' | 'ai' | 'fde' | 'fullstack';
 
 export interface ResumePresetMeta {
   id: ResumePresetId;
@@ -1876,5 +2005,21 @@ export const RESUME_PRESETS: ResumePresetMeta[] = [
       'Technical Deployment Lead',
     ],
     data: FDE_VERSION_RESUME_DATA,
+  },
+  {
+    id: 'fullstack',
+    label: 'Full Stack (React + Python)',
+    badge: 'React + Python',
+    icon: 'Layers',
+    roleTitle: 'Senior Full Stack Engineer (React.js & Python)',
+    tagline: 'React 18/19, Next.js, TypeScript, Python, FastAPI, Django, PostgreSQL, Redis, AWS',
+    color: 'from-indigo-600 to-emerald-600',
+    targetRoles: [
+      'Senior Full Stack Engineer',
+      'Full Stack Engineer (React & Python)',
+      'Staff Full Stack Engineer',
+      'Product Engineer',
+    ],
+    data: FULLSTACK_REACT_PYTHON_RESUME_DATA,
   },
 ];

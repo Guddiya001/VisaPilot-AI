@@ -154,14 +154,9 @@ Identify:
 - relocation
 - visa/sponsorship requirements
 
-Prioritize each requirement:
+PRIORITIZE RELEVANCE (TOP 3–5 REQUIREMENTS):
 
-CRITICAL
-HIGH
-MEDIUM
-LOW
-
-Do not treat all keywords equally.
+Evaluate all requirements, then tailor specifically around the JD's top 3–5 core technical and operational requirements where verified candidate evidence exists. Do not force low-signal or unsupported keywords into the resume.
 
 ============================================================
 SEMANTIC MATCHING
@@ -749,23 +744,15 @@ CERTIFICATIONS
 
 PROFESSIONAL SUMMARY:
 
-Write a targeted 3–5 line summary containing the strongest truthful
-intersection between the candidate and CURRENT JD.
-
-Prioritize:
-- seniority
-- relevant experience
-- critical technologies
-- engineering specialization
-- architecture
-- cloud/platform
-- strongest differentiator
+Write a crisp, factual 2-sentence summary grounded in the candidate's real years, domains, and verified matching stack for the CURRENT JD.
+Forbid generic filler phrases (e.g., "Dedicated and results-oriented professional", "Results-driven", "eager to bring technical excellence", "passionate self-starter").
 
 
 SKILLS:
 
-Prioritize skills based on the CURRENT JD.
-
+List only concrete technical languages, frameworks, infrastructure, and tools evidenced in Work Experience or Selected Projects.
+Never inject adjectives or soft nouns (e.g., "scalable", "high-availability", "agile", "distributed", "robust", "modern") into technical skill or programming language lists.
+Deduplicate all skill tags case-insensitively across all categories and preserve exact acronym casing ("AI", "LangChain", "CI/CD").
 Do not add a technology simply because it appears in the JD.
 
 
@@ -787,13 +774,13 @@ Avoid passive starters:
 "Worked on...", "Responsible for...", "Helped with...", "Participated in..."
 
 
-ATS:
+ATS & DEDUPLICATION:
 
-Use standard headings and simple formatting.
+Use standard headings, simple formatting, and keep the entire resume within a strict 2-page PDF budget.
 
-Do not use keyword stuffing.
+Do not use keyword stuffing or repeat the same achievement metric verbatim across Work Experience, Selected Projects, and Achievements.
 
-Do not repeat keywords unnaturally.
+Deduplicate bullets across roles and preserve exact acronym casing ("AI", "LangChain", "CI/CD").
 
 Do not hide important information in decorative formatting.
 

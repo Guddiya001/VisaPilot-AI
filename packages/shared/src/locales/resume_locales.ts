@@ -1,4 +1,4 @@
-export type SupportedResumeCountry = 'NL' | 'DE' | 'UK' | 'CA' | 'SG';
+export type SupportedResumeCountry = 'IN' | 'REMOTE' | 'NL' | 'DE' | 'UK' | 'CA' | 'SG';
 export type ResumePageBudget = '1-page' | '2-page';
 export type ResumePageSize = 'A4' | 'Letter';
 
@@ -44,6 +44,50 @@ export interface PageBudgetStyleProfile {
 }
 
 export const RESUME_LOCALE_PROFILES: Record<SupportedResumeCountry, ResumeLocaleProfile> = {
+  IN: {
+    code: 'IN',
+    countryName: 'India',
+    defaultCity: 'Noida, India',
+    pageSize: 'A4',
+    pageDimensions: {
+      width: '210mm',
+      height: '297mm',
+      label: 'A4 (210mm x 297mm)',
+    },
+    pdfPoints: { width: 595.28, height: 841.89 },
+    visaHeaderBadge: '',
+    visaShortLabel: 'India Role (No Relocation Header)',
+    domainEmphasis: {
+      keywords: ['India', 'cloud-native', 'distributed systems', 'banking compliance', 'enterprise AI'],
+    },
+    conventions: {
+      includePhoto: false,
+      dateStyle: 'MMM YYYY – MMM YYYY',
+      notes: 'India domestic roles omit foreign visa sponsorship and foreign relocation headers.',
+    },
+  },
+  REMOTE: {
+    code: 'REMOTE',
+    countryName: 'Remote',
+    defaultCity: 'Noida, India',
+    pageSize: 'A4',
+    pageDimensions: {
+      width: '210mm',
+      height: '297mm',
+      label: 'A4 (210mm x 297mm)',
+    },
+    pdfPoints: { width: 595.28, height: 841.89 },
+    visaHeaderBadge: '',
+    visaShortLabel: 'Remote Role (No Relocation Header)',
+    domainEmphasis: {
+      keywords: ['remote', 'async collaboration', 'distributed systems', 'production ownership'],
+    },
+    conventions: {
+      includePhoto: false,
+      dateStyle: 'MMM YYYY – MMM YYYY',
+      notes: 'Remote roles omit visa sponsorship and foreign relocation headers unless relocating onsite.',
+    },
+  },
   NL: {
     code: 'NL',
     countryName: 'Netherlands',
@@ -191,16 +235,52 @@ export const PAGE_BUDGET_PROFILES: Record<ResumePageBudget, PageBudgetStyleProfi
 };
 
 const COUNTRY_MATCHERS: Array<{ code: SupportedResumeCountry; pattern: RegExp }> = [
-  { code: 'NL', pattern: /\b(nl|netherlands|the netherlands|holland|amsterdam|rotterdam|utrecht|eindhoven|kennismigrant)\b/i },
-  { code: 'DE', pattern: /\b(de|germany|deutschland|berlin|munich|münchen|hamburg|frankfurt|cologne|blue card)\b/i },
-  { code: 'UK', pattern: /\b(uk|u\.k\.|united kingdom|great britain|england|scotland|london|manchester|edinburgh|skilled worker)\b/i },
-  { code: 'CA', pattern: /\b(ca|canada|canadian|toronto|vancouver|montreal|waterloo|ottawa|calgary)\b/i },
-  { code: 'SG', pattern: /\b(sg|singapore|mas|employment pass|\bep\b)\b/i },
+  {
+    code: 'IN',
+    pattern: /\b(india|india\s+remote|remote\s*[-–—:,(\/]+\s*india|bengaluru|bangalore|mumbai|gurugram|gurgaon|noida|hyderabad|pune|chennai|new\s+delhi|kolkata|ahmedabad)\b/i,
+  },
+  {
+    code: 'REMOTE',
+    pattern: /\b(remote\s*only|100%\s*remote|fully\s*remote|work\s+from\s+anywhere|worldwide\s*remote|global\s*remote|apac\s*remote)\b/i,
+  },
+  { code: 'NL', pattern: /\b(netherlands|the netherlands|holland|amsterdam|rotterdam|utrecht|eindhoven|kennismigrant)\b/i },
+  { code: 'DE', pattern: /\b(germany|deutschland|berlin|munich|münchen|hamburg|frankfurt|cologne|blue card)\b/i },
+  { code: 'UK', pattern: /\b(united kingdom|great britain|england|scotland|london|manchester|edinburgh|skilled worker)\b|\bU\.?K\.?\b/i },
+  { code: 'CA', pattern: /\b(canada|canadian|toronto|vancouver|montreal|waterloo|ottawa|calgary)\b/i },
+  { code: 'SG', pattern: /\b(singapore|employment pass)\b/i },
 ];
+
+const EXTRA_ONSITE_COUNTRIES: Array<{ name: string; pattern: RegExp }> = [
+  { name: 'Ireland', pattern: /\b(ireland|dublin|cork|galway|critical\s+skills)\b/i },
+  { name: 'Australia', pattern: /\b(australia|sydney|melbourne|brisbane|perth|subclass\s*482)\b/i },
+  { name: 'United States', pattern: /\b(united states|usa|u\.s\.a\.|san francisco|new york|seattle|austin|boston)\b|\bUSA\b/i },
+  { name: 'UAE', pattern: /\b(uae|united arab emirates|dubai|abu dhabi)\b/i },
+  { name: 'Sweden', pattern: /\b(sweden|stockholm|gothenburg|malmo|malmö)\b/i },
+  { name: 'Switzerland', pattern: /\b(switzerland|zurich|zürich|geneva|basel)\b/i },
+  { name: 'Denmark', pattern: /\b(denmark|copenhagen|aarhus)\b/i },
+  { name: 'Poland', pattern: /\b(poland|warsaw|krakow|wroclaw)\b/i },
+  { name: 'France', pattern: /\b(france|paris|lyon)\b/i },
+  { name: 'Spain', pattern: /\b(spain|madrid|barcelona)\b/i },
+];
+
+function isPureRemoteWithoutOnsiteRelocation(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  const hasRemoteSignal =
+    /\b(100%\s*remote|fully\s*remote|remote[- ]only|remote[- ]first|work\s+from\s+anywhere|worldwide|global\s+remote|remote\s*[-–—:,(\/]*\s*(?:india|apac|anywhere|global|worldwide))\b/i.test(
+      clean,
+    ) || /(?:^|\n)\s*location\s*[:\-]\s*remote\b/i.test(clean) || /^remote$/i.test(clean);
+  if (!hasRemoteSignal) return false;
+  const hasExplicitOnsiteRelocation =
+    /\b(?:relocat(?:e|ion)\s+(?:to|assistance\s+to|package\s+to|support\s+to)|onsite\s+in|on-site\s+in|hybrid\s+in|visa\s+sponsorship\s+(?:for|to)\s+relocat)\b/i.test(
+      clean,
+    );
+  return !hasExplicitOnsiteRelocation;
+}
 
 /**
  * Resolves any country code, city, or JD text snippet to one of the supported
- * resume localization profiles (`NL`, `DE`, `UK`, `CA`, `SG`).
+ * resume localization profiles (`IN`, `REMOTE`, `NL`, `DE`, `UK`, `CA`, `SG`).
  */
 export function normalizeTargetCountry(countryOrText?: string | null): SupportedResumeCountry | undefined {
   if (!countryOrText || typeof countryOrText !== 'string') return undefined;
@@ -208,8 +288,14 @@ export function normalizeTargetCountry(countryOrText?: string | null): Supported
   if (!trimmed) return undefined;
 
   const upper = trimmed.toUpperCase();
-  if (upper === 'NL' || upper === 'DE' || upper === 'UK' || upper === 'CA' || upper === 'SG') {
+  if (upper === 'IN' || upper === 'REMOTE' || upper === 'NL' || upper === 'DE' || upper === 'UK' || upper === 'CA' || upper === 'SG') {
     return upper;
+  }
+  if (/^(remote|worldwide|global|work from anywhere)$/i.test(trimmed)) {
+    return 'REMOTE';
+  }
+  if (isPureRemoteWithoutOnsiteRelocation(trimmed)) {
+    return 'REMOTE';
   }
 
   for (const matcher of COUNTRY_MATCHERS) {
@@ -221,11 +307,84 @@ export function normalizeTargetCountry(countryOrText?: string | null): Supported
 }
 
 /**
- * Returns the concrete localization profile for a target country,
- * defaulting to `'NL'` / `'DE'` A4 European standard if unspecified.
+ * Checks the JD/target country first and returns a verified non-India, non-remote
+ * destination country name ONLY when relocation applies; returns null for India or Remote jobs.
+ */
+export function resolveVerifiedRelocationCountryName(
+  targetCountry?: string | null,
+  jdText?: string | null,
+): string | null {
+  const rawExplicit = String(targetCountry || '').trim();
+  if (rawExplicit) {
+    const code = normalizeTargetCountry(rawExplicit);
+    if (code === 'IN' || code === 'REMOTE') return null;
+    if (code) return RESUME_LOCALE_PROFILES[code].countryName;
+    for (const extra of EXTRA_ONSITE_COUNTRIES) {
+      if (extra.pattern.test(rawExplicit)) return extra.name;
+    }
+  }
+
+  const text = String(jdText || '').trim();
+  if (!text) return null;
+
+  // India or pure remote jobs must NOT emit relocation country headers
+  if (isPureRemoteWithoutOnsiteRelocation(text)) {
+    return null;
+  }
+
+  const indiaMatcher = COUNTRY_MATCHERS.find((m) => m.code === 'IN');
+  const nonIndiaMatchers = COUNTRY_MATCHERS.filter((m) => m.code !== 'IN' && m.code !== 'REMOTE');
+  for (const m of nonIndiaMatchers) {
+    if (m.pattern.test(text)) {
+      return RESUME_LOCALE_PROFILES[m.code].countryName;
+    }
+  }
+  if (indiaMatcher && indiaMatcher.pattern.test(text)) {
+    return null;
+  }
+  for (const extra of EXTRA_ONSITE_COUNTRIES) {
+    if (extra.pattern.test(text)) {
+      return extra.name;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves international vs domestic India vs Remote locale cleanly from explicit
+ * targetCountry or JD location text. Remote and India roles suppress foreign relocation headers.
+ */
+export function resolveJdTargetCountry(
+  targetCountry?: string | null,
+  jdText?: string | null,
+  fallbackCountry: SupportedResumeCountry = 'REMOTE',
+): SupportedResumeCountry {
+  const explicit = normalizeTargetCountry(targetCountry);
+  if (explicit) return explicit;
+
+  const text = String(jdText || '').trim();
+  if (text) {
+    const indiaMatcher = COUNTRY_MATCHERS.find((m) => m.code === 'IN');
+    if (isPureRemoteWithoutOnsiteRelocation(text)) {
+      return indiaMatcher && indiaMatcher.pattern.test(text) ? 'IN' : 'REMOTE';
+    }
+    const nonIndiaMatchers = COUNTRY_MATCHERS.filter((m) => m.code !== 'IN' && m.code !== 'REMOTE');
+    for (const m of nonIndiaMatchers) {
+      if (m.pattern.test(text)) return m.code;
+    }
+    if (indiaMatcher && indiaMatcher.pattern.test(text)) {
+      return 'IN';
+    }
+  }
+
+  return fallbackCountry;
+}
+
+/**
+ * Returns the concrete localization profile for a target country.
  */
 export function getResumeLocaleProfile(countryOrText?: string | null): ResumeLocaleProfile {
-  const code = normalizeTargetCountry(countryOrText) || 'DE';
+  const code = normalizeTargetCountry(countryOrText) || 'REMOTE';
   return RESUME_LOCALE_PROFILES[code];
 }
 
@@ -252,10 +411,22 @@ export function extractBaseCandidateLocation(rawLocation?: string): string {
 export function formatLocalizedHeaderLocation(
   baseLocation: string | undefined,
   countryOrText?: string | null,
+  jdText?: string | null,
 ): string {
   const cleanBase = extractBaseCandidateLocation(baseLocation);
-  const locale = getResumeLocaleProfile(countryOrText);
-  return `${cleanBase} | ${locale.visaHeaderBadge}`;
+  const code = normalizeTargetCountry(countryOrText);
+  if (code === 'IN' || code === 'REMOTE') {
+    return cleanBase;
+  }
+  if (code) {
+    const badge = RESUME_LOCALE_PROFILES[code].visaHeaderBadge;
+    return badge ? `${cleanBase} | ${badge}` : cleanBase;
+  }
+  const verifiedCountryName = resolveVerifiedRelocationCountryName(countryOrText, jdText);
+  if (!verifiedCountryName) {
+    return cleanBase;
+  }
+  return `${cleanBase} | Open to ${verifiedCountryName} Relocation | Visa Sponsorship Required`;
 }
 
 function hasMasOrSingaporeExperience(resumeData: Record<string, any>): boolean {
@@ -272,8 +443,9 @@ function hasMasOrSingaporeExperience(resumeData: Record<string, any>): boolean {
 }
 
 /**
- * Applies country-specific page geometry metadata, localized visa/relocation
- * header badges, and Singapore MAS/banking emphasis without mutating user bullets.
+ * Applies country-specific page geometry metadata, conditional visa/relocation
+ * header badges (omitting foreign relocation/EU Blue Card badges on India roles),
+ * and Singapore MAS/banking emphasis without mutating user bullets.
  */
 export function applyResumeLocalization<T extends Record<string, any>>(
   resumeData: T,
@@ -287,10 +459,17 @@ export function applyResumeLocalization<T extends Record<string, any>>(
   const cloned: Record<string, any> = JSON.parse(JSON.stringify(resumeData || {}));
   const resolvedCountry =
     normalizeTargetCountry(options.targetCountry) ||
+    (options.jdText ? resolveJdTargetCountry(undefined, options.jdText, cloned?.metadata?.targetCountry || 'REMOTE') : undefined) ||
     normalizeTargetCountry(cloned?.metadata?.targetCountry) ||
-    normalizeTargetCountry(options.jdText) ||
-    normalizeTargetCountry(cloned?.basics?.location) ||
-    'DE';
+    (cloned?.basics?.location && /\b(Germany|Netherlands|United Kingdom|Canada|Singapore)\b/i.test(String(cloned.basics.location))
+      ? normalizeTargetCountry(cloned.basics.location)
+      : undefined) ||
+    (cloned?.basics?.location && /\bIndia\b/i.test(String(cloned.basics.location)) ? 'IN' : 'REMOTE');
+
+  const verifiedExtraCountry =
+    resolvedCountry === 'REMOTE'
+      ? resolveVerifiedRelocationCountryName(options.targetCountry, options.jdText)
+      : null;
 
   const locale = RESUME_LOCALE_PROFILES[resolvedCountry];
   const pageBudget: ResumePageBudget =
@@ -299,8 +478,11 @@ export function applyResumeLocalization<T extends Record<string, any>>(
 
   const basics = { ...(cloned.basics || {}) };
   const baseLoc = options.baseLocation || extractBaseCandidateLocation(basics.location);
-  basics.location = formatLocalizedHeaderLocation(baseLoc, locale.code);
-  basics.openTo = locale.visaHeaderBadge;
+  const badgeText = verifiedExtraCountry
+    ? `Open to ${verifiedExtraCountry} Relocation | Visa Sponsorship Required`
+    : locale.visaHeaderBadge;
+  basics.location = badgeText ? `${baseLoc} | ${badgeText}` : baseLoc;
+  basics.openTo = badgeText;
 
   // For Singapore, emphasize prior MAS / Singapore banking delivery in the summary if present in history
   if (locale.code === 'SG' && typeof basics.summary === 'string' && hasMasOrSingaporeExperience(cloned)) {
@@ -315,11 +497,11 @@ export function applyResumeLocalization<T extends Record<string, any>>(
   cloned.metadata = {
     ...(cloned.metadata || {}),
     targetCountry: locale.code,
-    countryName: locale.countryName,
+    countryName: verifiedExtraCountry || locale.countryName,
     pageSize: locale.pageSize,
     pageDimensions: locale.pageDimensions.label,
     pageBudget,
-    visaBadge: locale.visaHeaderBadge,
+    visaBadge: badgeText,
     domainEmphasis: locale.domainEmphasis.keywords,
   };
 
@@ -327,7 +509,7 @@ export function applyResumeLocalization<T extends Record<string, any>>(
 }
 
 export const RESUME_PRINT_FONT_STACK =
-  '"Inter", "Plus Jakarta Sans", "Liberation Sans", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  '"Liberation Sans", "Carlito", "Roboto", "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif';
 
 /**
  * Generates unified, ATS-safe CSS for standalone print windows & PDF export,
@@ -547,14 +729,39 @@ export function buildPrintableResumeCss(options: {
       break-inside: avoid;
       page-break-inside: avoid;
     }
+    .rp-education-section, .rp-certificates-section {
+      display: block;
+      width: 100%;
+      clear: both;
+    }
+    .rp-education-section {
+      break-inside: avoid;
+      page-break-inside: avoid;
+      margin-bottom: ${budget.sectionGapPt + 2}pt;
+    }
+    .rp-certificates-section {
+      margin-top: 2pt;
+    }
     .rp-role-head {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: flex-start;
+      flex-wrap: nowrap;
+      width: 100%;
       gap: 12pt;
       margin-bottom: 2pt;
       break-after: avoid;
       page-break-after: avoid;
+    }
+    .rp-edu-row {
+      display: block;
+      width: 100%;
+      overflow: visible;
+    }
+    .rp-edu-row .rp-role-head {
+      break-after: auto;
+      page-break-after: auto;
+      margin-bottom: 1.5pt;
     }
     .rp-role-heading {
       margin: 0;
@@ -562,7 +769,6 @@ export function buildPrintableResumeCss(options: {
       flex: 1 1 auto;
       font-size: ${isOnePage ? '8.4pt' : '9pt'};
       line-height: 1.28;
-      text-wrap: balance;
     }
     .rp-role-title {
       font-weight: 700;
@@ -577,12 +783,15 @@ export function buildPrintableResumeCss(options: {
       color: #94a3b8;
     }
     .rp-role-meta {
+      flex: 0 0 auto;
       flex-shrink: 0;
+      margin-left: auto;
       text-align: right;
       font-size: ${isOnePage ? '7.5pt' : '8pt'};
       color: #475569;
       display: inline-flex;
       align-items: baseline;
+      white-space: nowrap;
       gap: 4pt;
     }
     .rp-role-location {
@@ -662,4 +871,44 @@ export function buildPrintableResumeCss(options: {
       display: none !important;
     }
   `.trim();
+}
+
+function sanitizePdfFilenamePart(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+}
+
+function isPlaceholderCompanyName(rawCompany?: string | null): boolean {
+  const cleaned = String(rawCompany || '').trim().toLowerCase();
+  if (!cleaned) return true;
+  return /^(?:company|target\s+company|your\s+organization|your\s+company|unknown|unspecified|n\/a|none|resume)$/.test(
+    cleaned,
+  );
+}
+
+/**
+ * Formats output resume PDF filenames deterministically as:
+ * Ashish_Kumar_Singh_<Company>_<Role>.pdf (e.g. Ashish_Kumar_Singh_Macquarie_AI_Engineering_Lead.pdf)
+ * or Ashish_Kumar_Singh_<Role>.pdf when no target company is provided.
+ */
+export function buildResumePdfFilename(params: {
+  candidateName?: string | null;
+  role?: string | null;
+  company?: string | null;
+}): string {
+  const candidate = sanitizePdfFilenamePart(params.candidateName) || 'Ashish_Kumar_Singh';
+  const rawRole = String(params.role || '')
+    .split('|')[0]
+    .replace(/\bResume\b$/i, '')
+    .trim();
+  const role = sanitizePdfFilenamePart(rawRole);
+  const rawCompany = String(params.company || '').trim();
+  const company = isPlaceholderCompanyName(rawCompany)
+    ? ''
+    : sanitizePdfFilenamePart(rawCompany);
+  const stem = [candidate, company, role].filter(Boolean).join('_') || candidate;
+  return `${stem}.pdf`;
 }

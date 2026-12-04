@@ -32,6 +32,8 @@ export class ResumesController {
       targetCountry?: string;
       pageBudget?: ResumePageBudget;
       fileName?: string;
+      role?: string;
+      companyName?: string;
       jobId?: string;
       engine?: 'auto' | 'chromium' | 'pure';
     },
@@ -44,6 +46,7 @@ export class ResumesController {
       .header('X-PDF-Engine', result.engine)
       .header('X-Page-Size', result.pageSize)
       .header('X-Resume-Locale', result.localeCode)
+      .header('X-Page-Count', String(result.pageCount ?? 1))
       .send(result.buffer);
   }
 

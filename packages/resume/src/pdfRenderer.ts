@@ -3,12 +3,21 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { sanitizeHumanResumeText } from '@visapilot/ai';
+import * as zlib from 'node:zlib';
+import {
+  sanitizeHumanResumeText,
+  fixAiOcrArtifacts,
+  cleanGenericSummaryFiller,
+  deduplicateSkillTags,
+  deduplicateTextItems,
+} from '@visapilot/ai';
 import {
   applyResumeLocalization,
   buildPrintableResumeCss,
   getPageBudgetProfile,
   getResumeLocaleProfile,
+  normalizeDateRangePeriod,
+  suppressRedundantProjectsForSeniorProfile,
   type ResumePageBudget,
   type ResumePageSize,
 } from '@visapilot/shared';
@@ -82,6 +91,7 @@ export interface PdfRenderOptions {
   targetCountry?: string | null;
   pageSize?: ResumePageSize;
   pageBudget?: ResumePageBudget;
+  maxPages?: number;
   engine?: 'auto' | 'chromium' | 'pure';
   fontDir?: string;
   timeoutMs?: number;
@@ -93,6 +103,7 @@ export interface PdfRenderOutput {
   pageSize: ResumePageSize;
   localeCode: string;
   pageBudget: ResumePageBudget;
+  pageCount?: number;
 }
 
 const KNOWN_BROWSER_PATHS = [
@@ -145,6 +156,28 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function estimateHelveticaTextWidth(text: string, fontSize: number, bold = false): number {
+  let units = 0;
+  for (const ch of toAsciiPdfSafe(text)) {
+    if (ch === 'i' || ch === 'l' || ch === 'I' || ch === '!' || ch === '|' || ch === '.' || ch === ',' || ch === ':' || ch === ';') {
+      units += 0.28;
+    } else if (ch === ' ') {
+      units += 0.28;
+    } else if (ch === '-' || ch === 'r' || ch === 't' || ch === 'f' || ch === 'j') {
+      units += 0.34;
+    } else if (ch === 'm' || ch === 'w' || ch === 'W' || ch === 'M') {
+      units += 0.82;
+    } else if (/[A-Z]/.test(ch)) {
+      units += 0.66;
+    } else if (/[0-9]/.test(ch)) {
+      units += 0.56;
+    } else {
+      units += 0.52;
+    }
+  }
+  return units * fontSize * (bold ? 1.06 : 1.0);
+}
+
 function wrapText(text: string, maxCharsPerLine: number): string[] {
   const words = toAsciiPdfSafe(text).split(/\s+/).filter(Boolean);
   const lines: string[] = [];
@@ -164,18 +197,64 @@ function wrapText(text: string, maxCharsPerLine: number): string[] {
   return lines;
 }
 
+function splitSkillItemsClean(raw: string): string[] {
+  const items: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of raw) {
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      if (current.trim()) items.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) items.push(current.trim());
+  return deduplicateSkillTags(items);
+}
+
 function normalizeSkillsLines(data: PrintableResumeInput): string[] {
+  const seenGlobal = new Set<string>();
+  const dedupLineItems = (items: string[]): string[] => {
+    const kept: string[] = [];
+    for (const item of items) {
+      const key = item.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!key || seenGlobal.has(key)) continue;
+      seenGlobal.add(key);
+      kept.push(item);
+    }
+    return kept;
+  };
+
   if (Array.isArray(data.skillsFlat) && data.skillsFlat.length > 0) {
-    return data.skillsFlat.map((s) => sanitizeHumanResumeText(String(s))).filter(Boolean);
+    return data.skillsFlat
+      .map((raw) => {
+        const line = sanitizeHumanResumeText(fixAiOcrArtifacts(String(raw)));
+        const idx = line.indexOf(':');
+        if (idx > 0) {
+          const cat = line.slice(0, idx).trim();
+          const items = dedupLineItems(splitSkillItemsClean(line.slice(idx + 1)));
+          return items.length > 0 ? `${cat}: ${items.join(', ')}` : '';
+        }
+        const items = dedupLineItems(splitSkillItemsClean(line));
+        return items.join(', ');
+      })
+      .filter(Boolean);
   }
   if (Array.isArray(data.skills)) {
-    const clean = data.skills.map((s) => sanitizeHumanResumeText(String(s))).filter(Boolean);
+    const clean = dedupLineItems(deduplicateSkillTags(data.skills.map(String)));
     return clean.length > 0 ? [`Core Stack: ${clean.join(', ')}`] : [];
   }
   if (data.skills && typeof data.skills === 'object') {
     return Object.entries(data.skills)
-      .filter(([, items]) => Array.isArray(items) && items.length > 0)
-      .map(([category, items]) => `${category}: ${(items || []).map(String).join(', ')}`);
+      .map(([category, items]) => {
+        if (!Array.isArray(items) || items.length === 0) return '';
+        const cleaned = dedupLineItems(deduplicateSkillTags(items.map(String)));
+        return cleaned.length > 0 ? `${sanitizeHumanResumeText(category)}: ${cleaned.join(', ')}` : '';
+      })
+      .filter(Boolean);
   }
   return [];
 }
@@ -243,8 +322,8 @@ export function normalizePrintableResumeData(
   const rawBasics: Partial<PdfResumeBasics> = localized.basics || {};
   const basics: PdfResumeBasics = {
     name: sanitizeHumanResumeText(rawBasics.name || 'Candidate'),
-    title: sanitizeHumanResumeText(rawBasics.title || 'Software Engineer'),
-    summary: sanitizeHumanResumeText(rawBasics.summary || ''),
+    title: sanitizeHumanResumeText(fixAiOcrArtifacts(rawBasics.title || 'Software Engineer')),
+    summary: cleanGenericSummaryFiller(fixAiOcrArtifacts(rawBasics.summary || ''), 2),
     location: sanitizeHumanResumeText(rawBasics.location || ''),
     email: rawBasics.email ? sanitizeHumanResumeText(rawBasics.email) : undefined,
     phone: rawBasics.phone ? sanitizeHumanResumeText(rawBasics.phone) : undefined,
@@ -253,46 +332,69 @@ export function normalizePrintableResumeData(
     portfolio: rawBasics.portfolio ? sanitizeHumanResumeText(rawBasics.portfolio) : undefined,
   };
 
-  return {
-    ...localized,
-    basics,
-    skillsFlat: normalizeSkillsLines(localized),
-    experience: (localized.experience || []).map((exp) => ({
-      ...exp,
-      role: sanitizeHumanResumeText(exp.role || exp.title || 'Engineer'),
-      company: sanitizeHumanResumeText(exp.company || ''),
-      client: exp.client ? sanitizeHumanResumeText(exp.client) : undefined,
-      location: exp.location ? sanitizeHumanResumeText(exp.location) : undefined,
-      period: exp.period ? sanitizeHumanResumeText(exp.period) : undefined,
-      bullets: (exp.bullets && exp.bullets.length > 0
+  const cleanExperience = (localized.experience || []).map((exp) => ({
+    ...exp,
+    role: sanitizeHumanResumeText(fixAiOcrArtifacts(exp.role || exp.title || 'Engineer')),
+    company: sanitizeHumanResumeText(exp.company || ''),
+    client: exp.client ? sanitizeHumanResumeText(exp.client) : undefined,
+    location: exp.location ? sanitizeHumanResumeText(exp.location) : undefined,
+    period: exp.period ? normalizeDateRangePeriod(exp.period, 'en-dash') : undefined,
+    bullets: deduplicateTextItems(
+      (exp.bullets && exp.bullets.length > 0
         ? exp.bullets
         : exp.description
           ? [exp.description]
           : []
-      ).map((b) => sanitizeHumanResumeText(b)),
-    })),
-    projects: (localized.projects || []).map((proj) => ({
-      ...proj,
-      name: sanitizeHumanResumeText(proj.name || proj.title || 'Project'),
-      technologies: proj.technologies ? sanitizeHumanResumeText(proj.technologies) : undefined,
-      description: sanitizeHumanResumeText(
+      ).map((b) => fixAiOcrArtifacts(String(b))),
+      0.82,
+    ),
+  }));
+
+  const rawCleanedProjects = (localized.projects || []).map((proj) => ({
+    ...proj,
+    name: sanitizeHumanResumeText(fixAiOcrArtifacts(proj.name || proj.title || 'Project')),
+    technologies: proj.technologies
+      ? splitSkillItemsClean(fixAiOcrArtifacts(proj.technologies)).join(', ')
+      : undefined,
+    description: sanitizeHumanResumeText(
+      fixAiOcrArtifacts(
         proj.description || (Array.isArray(proj.bullets) ? proj.bullets.join(' ') : ''),
       ),
-      bullets: Array.isArray(proj.bullets)
-        ? proj.bullets.map((b) => sanitizeHumanResumeText(b))
-        : undefined,
-    })),
+    ),
+    bullets: Array.isArray(proj.bullets)
+      ? deduplicateTextItems(proj.bullets.map((b) => fixAiOcrArtifacts(String(b))), 0.82)
+      : undefined,
+  }));
+
+  const seniorYears =
+    Number((localized as any)?.candidateProfile?.totalExperienceYears) ||
+    (cleanExperience.length >= 3 ? 10 : cleanExperience.length * 2);
+
+  return {
+    ...localized,
+    basics,
+    skillsFlat: normalizeSkillsLines(localized),
+    experience: cleanExperience,
+    projects: suppressRedundantProjectsForSeniorProfile(
+      rawCleanedProjects,
+      cleanExperience,
+      seniorYears,
+    ),
     education: (localized.education || []).map((edu) => ({
       ...edu,
-      degree: sanitizeHumanResumeText(edu.degree || ''),
-      school: sanitizeHumanResumeText(edu.school || edu.institution || ''),
-      location: edu.location ? sanitizeHumanResumeText(edu.location) : undefined,
-      year: sanitizeHumanResumeText(edu.year || edu.period || ''),
+      degree: sanitizeHumanResumeText(fixAiOcrArtifacts(edu.degree || '')),
+      school: sanitizeHumanResumeText(fixAiOcrArtifacts(edu.school || edu.institution || '')),
+      location: edu.location ? sanitizeHumanResumeText(fixAiOcrArtifacts(edu.location)) : undefined,
+      year: normalizeDateRangePeriod(edu.year || edu.period || '', 'en-dash'),
     })),
-    certificates: (localized.certificates || localized.certifications || []).map((c) =>
-      sanitizeHumanResumeText(String(c)),
+    certificates: deduplicateTextItems(
+      (localized.certificates || localized.certifications || []).map((c) => fixAiOcrArtifacts(String(c))),
+      0.85,
     ),
-    achievements: (localized.achievements || []).map((a) => sanitizeHumanResumeText(String(a))),
+    achievements: deduplicateTextItems(
+      (localized.achievements || []).map((a) => fixAiOcrArtifacts(String(a))),
+      0.75,
+    ),
     languages: (localized.languages || []).map((l) => sanitizeHumanResumeText(String(l))),
   };
 }
@@ -311,29 +413,43 @@ export class ResumePdfDocument {
   private readonly rightMargin: number;
   private readonly bottomMargin: number;
   private readonly compact: boolean;
+  private readonly maxPages: number;
+  private truncated = false;
 
-  constructor(options: { pageSize?: ResumePageSize; pageBudget?: ResumePageBudget } = {}) {
+  constructor(options: { pageSize?: ResumePageSize; pageBudget?: ResumePageBudget; maxPages?: number } = {}) {
     const isLetter = options.pageSize === 'Letter';
     this.compact = options.pageBudget === '1-page';
+    this.maxPages = Math.max(1, options.maxPages ?? (this.compact ? 1 : 2));
     this.pageWidth = isLetter ? 612 : 595.28;
     this.pageHeight = isLetter ? 792 : 841.89;
     this.rightMargin = this.pageWidth - 38;
-    this.bottomMargin = this.compact ? 28 : 38;
+    this.bottomMargin = this.compact ? 26 : 34;
     this.newPage();
   }
 
-  private newPage(): void {
+  private currentPageNumber(): number {
+    return this.pages.length + (this.currentPageOps.length > 0 || this.pages.length === 0 ? 1 : 0);
+  }
+
+  private newPage(): boolean {
+    if (this.pages.length >= this.maxPages - 1 && this.currentPageOps.length > 0) {
+      this.truncated = true;
+      return false;
+    }
     if (this.currentPageOps.length > 0) {
       this.pages.push(this.currentPageOps.join('\n'));
       this.currentPageOps = [];
     }
-    this.currentY = this.pageHeight - (this.compact ? 30 : 38);
+    this.currentY = this.pageHeight - (this.compact ? 28 : 36);
+    return true;
   }
 
-  private ensureSpace(requiredHeight: number): void {
+  private ensureSpace(requiredHeight: number): boolean {
+    if (this.truncated) return false;
     if (this.currentY - requiredHeight < this.bottomMargin) {
-      this.newPage();
+      return this.newPage();
     }
+    return true;
   }
 
   private addText(
@@ -393,12 +509,13 @@ export class ResumePdfDocument {
     this.currentY -= this.compact ? 10 : 13;
   }
 
-  public renderSectionTitle(title: string): void {
-    this.ensureSpace(26);
+  public renderSectionTitle(title: string, minFollowUpHeight = 0): boolean {
+    if (!this.ensureSpace(26 + minFollowUpHeight)) return false;
     this.addText(title.toUpperCase(), this.leftMargin, this.currentY, 'F2', this.compact ? 9.5 : 10.5);
     this.currentY -= 4;
     this.addHorizontalRule(this.currentY);
     this.currentY -= this.compact ? 11 : 13;
+    return true;
   }
 
   public renderParagraph(text: string): void {
@@ -406,35 +523,36 @@ export class ResumePdfDocument {
     const size = this.compact ? 8.2 : 9;
     const step = this.compact ? 10.8 : 12.5;
     for (const line of wrapText(text, maxChars)) {
-      this.ensureSpace(step + 2);
+      if (!this.ensureSpace(step + 2)) return;
       this.addText(line, this.leftMargin, this.currentY, 'F1', size);
       this.currentY -= step;
     }
     this.currentY -= this.compact ? 2 : 4;
   }
 
-  public renderBullet(text: string): void {
+  public renderBullet(text: string): boolean {
     const maxChars = this.compact ? 104 : 94;
     const size = this.compact ? 8.2 : 9;
     const step = this.compact ? 10.5 : 12;
     const lines = wrapText(text, maxChars);
     for (let i = 0; i < lines.length; i++) {
-      this.ensureSpace(step + 2);
+      if (!this.ensureSpace(step + 2)) return false;
       const prefix = i === 0 ? '- ' : '  ';
       this.addText(prefix + lines[i], this.leftMargin + 5, this.currentY, 'F1', size);
       this.currentY -= step;
     }
     this.currentY -= this.compact ? 1 : 2;
+    return true;
   }
 
   public renderSkills(skillsLines: string[]): void {
     if (skillsLines.length === 0) return;
-    this.renderSectionTitle('Core Technical Skills');
+    if (!this.renderSectionTitle('Core Technical Skills')) return;
     const size = this.compact ? 8.2 : 9;
     const step = this.compact ? 10.5 : 12;
     for (const entry of skillsLines) {
       for (const line of wrapText(entry, this.compact ? 106 : 96)) {
-        this.ensureSpace(step + 2);
+        if (!this.ensureSpace(step + 2)) return;
         this.addText(line, this.leftMargin + 4, this.currentY, 'F1', size);
         this.currentY -= step;
       }
@@ -444,30 +562,34 @@ export class ResumePdfDocument {
 
   public renderExperience(experiences: PdfResumeExperience[]): void {
     if (experiences.length === 0) return;
-    this.renderSectionTitle('Work Experience');
+    if (!this.renderSectionTitle('Work Experience', 30)) return;
     for (const exp of experiences) {
-      this.ensureSpace(34);
       const role = toAsciiPdfSafe(exp.role || exp.title || 'Engineer');
       const company = toAsciiPdfSafe(exp.company || '');
       const clientPart = exp.client ? ` (${toAsciiPdfSafe(exp.client)})` : '';
-      const heading = `${role} | ${company}${clientPart}`;
-      this.addText(heading, this.leftMargin, this.currentY, 'F2', this.compact ? 8.8 : 9.5);
-
+      const heading = company ? `${role} | ${company}${clientPart}` : role;
       const meta = [exp.location, exp.period].filter(Boolean).map((v) => toAsciiPdfSafe(v!)).join(' | ');
+      const metaSize = this.compact ? 8 : 8.5;
+      const headingSize = this.compact ? 8.8 : 9.4;
+      const metaWidth = meta ? estimateHelveticaTextWidth(meta, metaSize, false) : 0;
+      const maxHeadingWidth = Math.max(140, this.rightMargin - this.leftMargin - metaWidth - 14);
+      const maxHeadingChars = Math.max(24, Math.floor(maxHeadingWidth / (headingSize * 0.51)));
+      const headingLines = wrapText(heading, maxHeadingChars);
+      const headingStep = this.compact ? 10.5 : 12;
+      if (!this.ensureSpace(headingLines.length * headingStep + 14)) return;
+
       if (meta) {
-        const metaWidth = meta.length * (this.compact ? 4.2 : 4.5);
-        this.addText(
-          meta,
-          Math.max(this.leftMargin + heading.length * 4.7, this.rightMargin - metaWidth),
-          this.currentY,
-          'F1',
-          this.compact ? 8 : 8.6,
-        );
+        const metaX = Math.max(this.leftMargin + 150, this.rightMargin - metaWidth);
+        this.addText(meta, metaX, this.currentY, 'F1', metaSize);
       }
-      this.currentY -= this.compact ? 11.5 : 13.5;
+      for (const hLine of headingLines) {
+        this.addText(hLine, this.leftMargin, this.currentY, 'F2', headingSize);
+        this.currentY -= headingStep;
+      }
+      this.currentY -= 2;
 
       for (const bullet of exp.bullets || []) {
-        this.renderBullet(bullet);
+        if (!this.renderBullet(bullet)) return;
       }
       this.currentY -= this.compact ? 2.5 : 4.5;
     }
@@ -475,16 +597,20 @@ export class ResumePdfDocument {
 
   public renderProjects(projects: PdfResumeProject[]): void {
     if (projects.length === 0) return;
-    this.renderSectionTitle('Selected Projects');
+    if (!this.renderSectionTitle('Selected Projects')) return;
     for (const proj of projects) {
-      this.ensureSpace(26);
+      if (!this.ensureSpace(26)) return;
       const title = toAsciiPdfSafe(proj.name || proj.title || 'Project');
       const header = proj.technologies ? `${title} | ${toAsciiPdfSafe(proj.technologies)}` : title;
-      this.addText(header, this.leftMargin, this.currentY, 'F2', this.compact ? 8.6 : 9.2);
-      this.currentY -= this.compact ? 11 : 13;
+      const hSize = this.compact ? 8.6 : 9.1;
+      for (const hLine of wrapText(header, this.compact ? 102 : 92)) {
+        if (!this.ensureSpace(12)) return;
+        this.addText(hLine, this.leftMargin, this.currentY, 'F2', hSize);
+        this.currentY -= this.compact ? 10.5 : 12;
+      }
       if (proj.bullets && proj.bullets.length > 0) {
         for (const bullet of proj.bullets) {
-          this.renderBullet(bullet);
+          if (!this.renderBullet(bullet)) return;
         }
       } else if (proj.description) {
         this.renderParagraph(proj.description);
@@ -495,37 +621,54 @@ export class ResumePdfDocument {
 
   public renderEducation(education: PdfResumeEducation[]): void {
     if (education.length === 0) return;
-    this.renderSectionTitle('Education');
+    if (!this.renderSectionTitle('Education', 30)) return;
+    const step = this.compact ? 10.5 : 12;
     for (const edu of education) {
-      this.ensureSpace(18);
-      const title = `${toAsciiPdfSafe(edu.degree)} | ${toAsciiPdfSafe(edu.school || edu.institution || '')}`;
-      this.addText(title, this.leftMargin, this.currentY, 'F2', this.compact ? 8.5 : 9.2);
+      const schoolName = toAsciiPdfSafe(edu.school || edu.institution || '');
+      const degreeName = toAsciiPdfSafe(edu.degree);
+      const title = schoolName ? `${degreeName} | ${schoolName}` : degreeName;
       const meta = [edu.location, edu.year || edu.period].filter(Boolean).map((v) => toAsciiPdfSafe(v!)).join(' | ');
+      const metaSize = this.compact ? 8 : 8.5;
+      const headingSize = this.compact ? 8.5 : 9.1;
+      const metaWidth = meta ? estimateHelveticaTextWidth(meta, metaSize, false) : 0;
+      const maxHeadingWidth = Math.max(140, this.rightMargin - this.leftMargin - metaWidth - 14);
+      const maxHeadingChars = Math.max(24, Math.floor(maxHeadingWidth / (headingSize * 0.5)));
+      const wrappedLines = wrapText(title, maxHeadingChars);
+      const rowHeight = Math.max(14, wrappedLines.length * step + 3);
+      if (!this.ensureSpace(rowHeight)) return;
+
+      const rowTopY = this.currentY;
       if (meta) {
-        const metaWidth = meta.length * 4.4;
-        this.addText(meta, this.rightMargin - metaWidth, this.currentY, 'F1', this.compact ? 8 : 8.5);
+        const metaX = Math.max(this.leftMargin + 150, this.rightMargin - metaWidth);
+        this.addText(meta, metaX, rowTopY, 'F1', metaSize);
       }
-      this.currentY -= this.compact ? 11.5 : 13.5;
+      for (const hLine of wrappedLines) {
+        this.addText(hLine, this.leftMargin, this.currentY, 'F2', headingSize);
+        this.currentY -= step;
+      }
+      this.currentY -= 2.5;
     }
-    this.currentY -= this.compact ? 2 : 4;
+    this.currentY -= this.compact ? 3 : 5;
   }
 
   public renderListSection(title: string, items: string[]): void {
     if (!items || items.length === 0) return;
-    this.renderSectionTitle(title);
+    if (!this.renderSectionTitle(title)) return;
     for (const item of items) {
-      this.renderBullet(item);
+      if (!this.renderBullet(item)) return;
     }
     this.currentY -= this.compact ? 2 : 4;
   }
 
   public toBuffer(): Buffer {
-    if (this.currentPageOps.length > 0) {
+    if (this.currentPageOps.length > 0 && this.pages.length < this.maxPages) {
       this.pages.push(this.currentPageOps.join('\n'));
       this.currentPageOps = [];
     }
+    const cappedPages = this.pages.slice(0, this.maxPages);
+    this.pages = cappedPages;
 
-    const totalPages = this.pages.length;
+    const totalPages = cappedPages.length;
     const objects: string[] = [];
     const offsets: number[] = [];
 
@@ -536,6 +679,7 @@ export class ResumePdfDocument {
 
     const fontRegularIndex = 3 + totalPages * 2;
     const fontBoldIndex = fontRegularIndex + 1;
+    const fontCmapIndex = fontBoldIndex + 1;
 
     for (let i = 0; i < totalPages; i++) {
       const pageObjIndex = 3 + i * 2;
@@ -551,11 +695,34 @@ export class ResumePdfDocument {
       );
     }
 
+    const toUnicodeCmapStream = [
+      '/CIDInit /ProcSet findresource begin',
+      '12 dict begin',
+      'begincmap',
+      '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+      '/CMapName /Adobe-Identity-UCS def',
+      '/CMapType 2 def',
+      '1 begincodespacerange',
+      '<20> <7E>',
+      'endcodespacerange',
+      '1 beginbfrange',
+      '<20> <7E> <0020>',
+      'endbfrange',
+      'endcmap',
+      'CMapName currentdict /CMap defineresource pop',
+      'end',
+      'end',
+    ].join('\n');
+    const cmapLength = Buffer.byteLength(toUnicodeCmapStream, 'ascii');
+
     objects.push(
-      `${fontRegularIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /StandardEncoding\n>>\nendobj`,
+      `${fontRegularIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /WinAnsiEncoding\n  /ToUnicode ${fontCmapIndex} 0 R\n>>\nendobj`,
     );
     objects.push(
-      `${fontBoldIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica-Bold\n  /Encoding /StandardEncoding\n>>\nendobj`,
+      `${fontBoldIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica-Bold\n  /Encoding /WinAnsiEncoding\n  /ToUnicode ${fontCmapIndex} 0 R\n>>\nendobj`,
+    );
+    objects.push(
+      `${fontCmapIndex} 0 obj\n<<\n  /Length ${cmapLength}\n>>\nstream\n${toUnicodeCmapStream}\nendstream\nendobj`,
     );
 
     let pdfString = '%PDF-1.4\n%\xE2\xE3\xCF\xD3\n';
@@ -575,6 +742,58 @@ export class ResumePdfDocument {
   }
 }
 
+/**
+ * Returns total page count for any PDF buffer (Chromium or pure-TS).
+ */
+export function countPdfPages(pdfBuffer: Buffer | string): number {
+  const raw = typeof pdfBuffer === 'string'
+    ? (fs.existsSync(pdfBuffer) ? fs.readFileSync(pdfBuffer).toString('binary') : pdfBuffer)
+    : pdfBuffer.toString('binary');
+  const pageLeafMatches = raw.match(/\/Type\s*\/Page(?![sA-Za-z])/g);
+  if (pageLeafMatches && pageLeafMatches.length > 0) {
+    return pageLeafMatches.length;
+  }
+  const countMatches = raw.match(/\/Count\s+(\d+)/g);
+  if (countMatches && countMatches.length > 0) {
+    const nums = countMatches.map((m) => Number(m.replace(/\D+/g, ''))).filter((n) => n > 0);
+    if (nums.length > 0) return Math.max(...nums);
+  }
+  return 1;
+}
+
+function shrinkResumeForPageBudget(data: PrintableResumeInput, level: number): PrintableResumeInput {
+  if (level <= 0) return data;
+  const clone: PrintableResumeInput = JSON.parse(JSON.stringify(data));
+  if (level >= 2) {
+    if (Array.isArray(clone.certificates) && clone.certificates.length > 4) {
+      clone.certificates = clone.certificates.slice(0, 4);
+    }
+    if (Array.isArray(clone.achievements) && clone.achievements.length > 2) {
+      clone.achievements = clone.achievements.slice(0, 2);
+    }
+  }
+  if (level >= 3 && Array.isArray(clone.experience)) {
+    clone.experience = clone.experience.map((exp, idx) => ({
+      ...exp,
+      bullets: Array.isArray(exp.bullets)
+        ? exp.bullets.slice(0, idx === 0 ? 5 : idx === 1 ? 4 : 2)
+        : [],
+    }));
+  }
+  if (level >= 4) {
+    if (Array.isArray(clone.experience)) {
+      clone.experience = clone.experience.map((exp, idx) => ({
+        ...exp,
+        bullets: Array.isArray(exp.bullets) ? exp.bullets.slice(0, idx === 0 ? 4 : 2) : [],
+      }));
+    }
+    if (Array.isArray(clone.projects) && clone.projects.length > 2) {
+      clone.projects = clone.projects.slice(0, 2);
+    }
+  }
+  return clone;
+}
+
 export function generatePureResumePdfBuffer(
   input: PrintableResumeInput,
   options: PdfRenderOptions = {},
@@ -586,22 +805,35 @@ export function generatePureResumePdfBuffer(
   const locale = getResumeLocaleProfile(normalized.metadata?.targetCountry || options.targetCountry);
   const pageSize = options.pageSize || normalized.metadata?.pageSize || locale.pageSize;
   const pageBudget = options.pageBudget || normalized.metadata?.pageBudget || '2-page';
+  const maxPages = Math.max(1, options.maxPages ?? (pageBudget === '1-page' ? 1 : 2));
 
-  const doc = new ResumePdfDocument({ pageSize, pageBudget });
-  doc.renderHeader(normalized.basics!);
-  if (normalized.basics?.summary) {
-    doc.renderSectionTitle('Professional Summary');
-    doc.renderParagraph(normalized.basics.summary);
+  const renderAttempt = (candidate: PrintableResumeInput, budgetMode: ResumePageBudget, capPages: number) => {
+    const doc = new ResumePdfDocument({ pageSize, pageBudget: budgetMode, maxPages: capPages });
+    doc.renderHeader(candidate.basics!);
+    if (candidate.basics?.summary) {
+      doc.renderSectionTitle('Professional Summary');
+      doc.renderParagraph(candidate.basics.summary);
+    }
+    doc.renderExperience(candidate.experience || []);
+    doc.renderSkills(candidate.skillsFlat || []);
+    doc.renderProjects(candidate.projects || []);
+    doc.renderEducation(candidate.education || []);
+    doc.renderListSection('Certifications', candidate.certificates || []);
+    doc.renderListSection('Achievements', candidate.achievements || []);
+    doc.renderListSection('Languages', candidate.languages || []);
+    return doc.toBuffer();
+  };
+
+  for (let level = 0; level <= 4; level++) {
+    const sizedInput = shrinkResumeForPageBudget(normalized, level);
+    const budgetMode: ResumePageBudget = level >= 1 ? '1-page' : pageBudget;
+    const buf = renderAttempt(sizedInput, budgetMode, maxPages + 2);
+    if (countPdfPages(buf) <= maxPages) {
+      return buf;
+    }
   }
-  doc.renderExperience(normalized.experience || []);
-  doc.renderSkills(normalized.skillsFlat || []);
-  doc.renderProjects(normalized.projects || []);
-  doc.renderEducation(normalized.education || []);
-  doc.renderListSection('Certifications', normalized.certificates || []);
-  doc.renderListSection('Achievements', normalized.achievements || []);
-  doc.renderListSection('Languages', normalized.languages || []);
 
-  return doc.toBuffer();
+  return renderAttempt(shrinkResumeForPageBudget(normalized, 4), '1-page', maxPages);
 }
 
 export function buildResumeHtmlDocument(
@@ -803,6 +1035,7 @@ async function renderWithBrowserOrFallback(params: {
           '--disable-dev-shm-usage',
           '--disable-background-networking',
           `--user-data-dir=${userDataDir}`,
+          '--no-pdf-header-footer',
           '--print-to-pdf-no-header',
           `--print-to-pdf=${pdfPath}`,
           fileUrl,
@@ -861,27 +1094,61 @@ export async function renderResumePdfBuffer(
   const locale = getResumeLocaleProfile(normalized.metadata?.targetCountry || options.targetCountry);
   const pageSize = options.pageSize || normalized.metadata?.pageSize || locale.pageSize;
   const pageBudget = options.pageBudget || normalized.metadata?.pageBudget || '2-page';
+  const maxPages = Math.max(1, options.maxPages ?? (pageBudget === '1-page' ? 1 : 2));
 
-  const html = buildResumeHtmlDocument(normalized, {
-    targetCountry: locale.code,
-    pageBudget,
-    fontDir: options.fontDir,
-  });
+  let bestOutput: PdfRenderOutput | null = null;
+  for (let level = 0; level <= 4; level++) {
+    const compacted = shrinkResumeForPageBudget(normalized, level);
+    const effectiveBudget: ResumePageBudget = level >= 1 ? '1-page' : pageBudget;
+    let html = buildResumeHtmlDocument(compacted, {
+      targetCountry: locale.code,
+      pageBudget: effectiveBudget,
+      fontDir: options.fontDir,
+    });
+    if (level >= 1) {
+      const compactOverride =
+        level >= 3
+          ? `<style>@page{size:${pageSize};margin:8mm 10mm;}.resume-print-window{font-size:8pt !important;line-height:1.22 !important;}.rp-section{margin-bottom:5pt !important;}.rp-role{margin-bottom:3pt !important;}</style>`
+          : `<style>@page{size:${pageSize};margin:9mm 11mm;}.resume-print-window{font-size:8.4pt !important;line-height:1.26 !important;}</style>`;
+      html = html.replace('</head>', `${compactOverride}\n</head>`);
+    }
 
-  return renderWithBrowserOrFallback({
-    html,
-    pureFallback: () =>
-      generatePureResumePdfBuffer(normalized, {
-        targetCountry: locale.code,
-        pageSize,
-        pageBudget,
-      }),
+    const attempt = await renderWithBrowserOrFallback({
+      html,
+      pureFallback: () =>
+        generatePureResumePdfBuffer(compacted, {
+          targetCountry: locale.code,
+          pageSize,
+          pageBudget: effectiveBudget,
+          maxPages,
+        }),
+      pageSize,
+      localeCode: locale.code,
+      pageBudget: effectiveBudget,
+      engine: options.engine,
+      timeoutMs: options.timeoutMs,
+    });
+
+    const pages = countPdfPages(attempt.buffer);
+    bestOutput = { ...attempt, pageCount: pages };
+    if (pages <= maxPages) {
+      return bestOutput;
+    }
+  }
+
+  // Final deterministic guarantee via capped pure-TS buffer if HTML exceeded maxPages
+  const cappedBuffer = generatePureResumePdfBuffer(
+    shrinkResumeForPageBudget(normalized, 4),
+    { targetCountry: locale.code, pageSize, pageBudget: '1-page', maxPages },
+  );
+  return {
+    buffer: cappedBuffer,
+    engine: bestOutput?.engine || 'pure-ts',
     pageSize,
     localeCode: locale.code,
-    pageBudget,
-    engine: options.engine,
-    timeoutMs: options.timeoutMs,
-  });
+    pageBudget: '1-page',
+    pageCount: countPdfPages(cappedBuffer),
+  };
 }
 
 export interface CoverLetterPdfInput {
@@ -986,29 +1253,52 @@ export async function renderCoverLetterPdfBuffer(
 }
 
 /**
- * Extracts text from uncompressed pure-TS PDF 1.4 literal streams for unit verification.
+ * Extracts text from uncompressed pure-TS PDF 1.4 literal streams and FlateDecode
+ * content streams for offline automated verification without external Python tools.
  */
 export function extractPdfText(pdfBuffer: Buffer | string): string {
-  const raw = typeof pdfBuffer === 'string'
-    ? (fs.existsSync(pdfBuffer) ? fs.readFileSync(pdfBuffer).toString('binary') : pdfBuffer)
-    : pdfBuffer.toString('binary');
+  const buf = typeof pdfBuffer === 'string'
+    ? (fs.existsSync(pdfBuffer) ? fs.readFileSync(pdfBuffer) : Buffer.from(pdfBuffer, 'binary'))
+    : pdfBuffer;
+  const raw = buf.toString('binary');
   const textChunks: string[] = [];
-  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  const streamRegex = /(<<[\s\S]*?>>)?\s*stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let match: RegExpExecArray | null;
 
+  const decodePdfEscapes = (s: string) =>
+    s
+      .replace(/\\\(/g, '(')
+      .replace(/\\\)/g, ')')
+      .replace(/\\\\/g, '\\');
+
   while ((match = streamRegex.exec(raw)) !== null) {
+    const dict = match[1] || '';
+    const streamRaw = match[2];
+    let content = streamRaw;
+    if (/\/FlateDecode\b/.test(dict)) {
+      try {
+        content = zlib.inflateSync(Buffer.from(streamRaw, 'binary')).toString('latin1');
+      } catch {
+        content = streamRaw;
+      }
+    }
+
     const btRegex = /BT([\s\S]*?)ET/g;
     let btMatch: RegExpExecArray | null;
-    while ((btMatch = btRegex.exec(match[1])) !== null) {
+    while ((btMatch = btRegex.exec(content)) !== null) {
       let currentLine = '';
       for (const line of btMatch[1].split(/\r?\n/)) {
-        const tjMatch = line.match(/\((.*?)\)\s*(?:Tj|')/);
-        if (tjMatch) {
-          const decoded = tjMatch[1]
-            .replace(/\\\(/g, '(')
-            .replace(/\\\)/g, ')')
-            .replace(/\\\\/g, '\\');
-          currentLine += (currentLine ? ' ' : '') + decoded;
+        const tjArrayMatch = line.match(/\[(.*?)\]\s*TJ/);
+        if (tjArrayMatch) {
+          const innerMatches = tjArrayMatch[1].match(/\((?:\\.|[^()])*\)/g) || [];
+          const joined = innerMatches.map((m) => decodePdfEscapes(m.slice(1, -1))).join('');
+          if (joined) currentLine += joined;
+        } else {
+          const tjMatch = line.match(/\((.*?)\)\s*(?:Tj|')/);
+          if (tjMatch) {
+            const decoded = decodePdfEscapes(tjMatch[1]);
+            currentLine += (currentLine ? ' ' : '') + decoded;
+          }
         }
         if (/T\*|(?:\d+(?:\.\d+)?\s+-\d+(?:\.\d+)?\s+Td)/.test(line) && currentLine.trim()) {
           textChunks.push(currentLine.trim());

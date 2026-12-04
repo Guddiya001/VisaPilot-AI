@@ -1,16 +1,42 @@
 /**
  * API client for communicating with the VisaPilot AI backend.
  */
+import { buildResumePdfFilename } from '@visapilot/shared';
 
 export const API_BASE =
   typeof window !== 'undefined'
     ? process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1'
     : 'http://localhost:4000/api/v1';
 
+interface FitCheckResult {
+  fitPassed: boolean;
+  eligible: boolean;
+  stackOverlapPercent: number;
+  thresholdPercent: number;
+  matchedCoreSkills: string[];
+  missingCoreSkills: string[];
+  unrelatedDisciplineDetected: string | null;
+  eligibilityFlag: {
+    passed: boolean;
+    workMode: string;
+    targetLocation: string;
+    visaSponsorshipMentioned: string;
+    crossBorderRemoteEligible: boolean;
+    reason?: string;
+  };
+  mismatchReport: {
+    headline: string;
+    reasons: string[];
+    recommendation: string;
+  } | null;
+}
+
 interface ApiResponse<T = unknown> {
   success: boolean;
   data?: T;
   error?: string;
+  fitCheckFailed?: boolean;
+  fitCheck?: FitCheckResult;
 }
 
 async function request<T>(
@@ -36,6 +62,23 @@ async function request<T>(
 
     if (!response.ok) {
       const errorBody = await response.text();
+      try {
+        const parsedError = JSON.parse(errorBody);
+        if (parsedError && typeof parsedError === 'object') {
+          return {
+            success: false,
+            error:
+              parsedError.error ||
+              parsedError.reason ||
+              `HTTP ${response.status}: Request rejected`,
+            fitCheckFailed: Boolean(parsedError.fitCheckFailed),
+            fitCheck: parsedError.fitCheck,
+            data: parsedError.data,
+          };
+        }
+      } catch {
+        // fallback to text message
+      }
       return {
         success: false,
         error: `HTTP ${response.status}: ${errorBody.slice(0, 200)}`,
@@ -124,14 +167,56 @@ export const aiApi = {
     });
   },
 
+  checkJobFit(params: {
+    jobDescription: string;
+    jobTitle?: string;
+    companyName?: string;
+    targetCountry?: string;
+  }) {
+    return request<FitCheckResult>('/ai/fit-check', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  async tailorResumeGate(params: {
+    jobDescription: string;
+    jobTitle?: string;
+    companyName?: string;
+    location?: string;
+    targetCountry?: string;
+    pageBudget?: '1-page' | '2-page';
+    forceGenerate?: boolean;
+  }): Promise<ApiResponse<{ eligibilityStatus: string; sponsorshipEvidence?: string | null; fitCheck?: FitCheckResult; resumeData?: Record<string, unknown>; fileName?: string }> & { status?: number; eligibilityStatus?: string; sponsorshipEvidence?: string | null; reason?: string }> {
+    try {
+      const response = await fetch('/api/tailor-resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const parsed = await response.json().catch(() => ({}));
+      return {
+        ...parsed,
+        success: Boolean(response.ok && parsed.success),
+        status: response.status,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : 'Tailor resume request failed',
+      };
+    }
+  },
+
   generateResume(params: {
     jobDescription: string;
     jobTitle?: string;
     companyName?: string;
-    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'auto';
+    strategy?: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto';
     resumeContent?: string;
     targetCountry?: string;
     pageBudget?: '1-page' | '2-page';
+    forceGenerate?: boolean;
   }) {
     return request<{
       jdAnalysis: {
@@ -151,7 +236,7 @@ export const aiApi = {
         keyResponsibilities: string[];
         techStack: string[];
       };
-      strategy: 'A' | 'B' | 'C' | 'D' | 'E';
+      strategy: 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
       strategyReason: string;
       resumeData: Record<string, unknown>;
       validationReport?: {
@@ -578,6 +663,8 @@ export const resumesApi = {
     targetCountry?: string;
     pageBudget?: '1-page' | '2-page';
     fileName?: string;
+    role?: string;
+    companyName?: string;
     jobId?: string;
   }): Promise<{ blob: Blob; fileName: string }> {
     const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
@@ -593,7 +680,14 @@ export const resumesApi = {
       throw new Error(`PDF render failed with HTTP ${response.status}`);
     }
     const blob = await response.blob();
-    const fallbackName = params.fileName || `${(params.resumeData?.basics?.name || 'Candidate').replace(/[^a-zA-Z0-9]+/g, '_')}_Resume.pdf`;
+    const contentDisp = response.headers.get('Content-Disposition') || '';
+    const headerMatch = contentDisp.match(/filename="?([^";]+)"?/i);
+    const derivedName = buildResumePdfFilename({
+      candidateName: params.resumeData?.basics?.name || 'Ashish Kumar Singh',
+      role: params.role || params.resumeData?.basics?.title,
+      company: params.companyName,
+    });
+    const fallbackName = params.fileName || headerMatch?.[1] || derivedName;
     return { blob, fileName: fallbackName.endsWith('.pdf') ? fallbackName : `${fallbackName}.pdf` };
   },
   async renderCoverLetterPdf(params: {

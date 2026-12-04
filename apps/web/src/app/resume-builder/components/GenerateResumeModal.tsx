@@ -16,6 +16,7 @@ import type { GenerationPhase, ResumeData } from '../types';
 import { GENERATION_PHASES } from '../types';
 import {
   RESUME_LOCALE_PROFILES,
+  buildResumePdfFilename,
   type SupportedResumeCountry,
   type ResumePageBudget,
 } from '../locales/resume_locales';
@@ -34,7 +35,7 @@ interface GenerateResumeModalProps {
 
 interface GenerateResult {
   jdAnalysis: Record<string, unknown>;
-  strategy: 'A' | 'B' | 'C' | 'D' | 'E';
+  strategy: 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
   strategyReason: string;
   resumeData: Record<string, unknown>;
   atsScore: number;
@@ -74,6 +75,7 @@ const STRATEGY_INFO: Record<string, { label: string; description: string; color:
   C: { label: 'Frontend Heavy', description: 'React, Next.js, Micro-Frontends, Web Performance, UI', color: 'from-amber-500 to-orange-500' },
   D: { label: 'SRE & Platform', description: 'AWS, Kubernetes, Terraform, Ansible, Linux, Observability', color: 'from-cyan-500 to-teal-500' },
   E: { label: 'Forward Deployed', description: 'FDE, Solutions Architecture, 0-to-1 Client Deployment', color: 'from-emerald-500 to-teal-600' },
+  F: { label: 'Full Stack (React + Python)', description: 'React, Next.js, TypeScript, Python, FastAPI, PostgreSQL', color: 'from-indigo-600 to-emerald-600' },
 };
 
 const DECISION_STYLES: Record<string, { bg: string; text: string; icon: typeof Rocket; label: string }> = {
@@ -154,12 +156,21 @@ export function GenerateResumeModal({
   const [jd, setJd] = useState(initialJobDescription);
   const [jobTitle, setJobTitle] = useState(initialJobTitle);
   const [companyName, setCompanyName] = useState(initialCompanyName);
-  const [strategy, setStrategy] = useState<'A' | 'B' | 'C' | 'D' | 'E' | 'auto'>('auto');
+  const [strategy, setStrategy] = useState<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'auto'>('auto');
   const [targetCountry, setTargetCountry] = useState<SupportedResumeCountry | 'auto'>('auto');
   const [pageBudget, setPageBudget] = useState<ResumePageBudget>('2-page');
   const [phase, setPhase] = useState<GenerationPhase>('idle');
   const [result, setResult] = useState<GenerateResult | null>(null);
   const [error, setError] = useState('');
+  const [fitCheckBlocked, setFitCheckBlocked] = useState<{
+    stackOverlapPercent: number;
+    thresholdPercent: number;
+    matchedCoreSkills: string[];
+    missingCoreSkills: string[];
+    unrelatedDisciplineDetected: string | null;
+    eligibilityFlag?: { passed: boolean; reason?: string; workMode?: string; targetLocation?: string };
+    mismatchReport?: { headline: string; reasons: string[]; recommendation: string } | null;
+  } | null>(null);
   const [showNetworking, setShowNetworking] = useState(false);
 
   // Improve score state
@@ -203,11 +214,25 @@ export function GenerateResumeModal({
     setDownloadingResumePdf(true);
     try {
       const jda = (result.jdAnalysis || {}) as Record<string, any>;
-      const resolvedCountry = targetCountry !== 'auto' ? targetCountry : (jda.country as string | undefined);
+      const rd = result.resumeData as Record<string, any>;
+      const resolvedCountry =
+        targetCountry !== 'auto'
+          ? targetCountry
+          : ((rd?.metadata?.targetCountry as string | undefined) || (jda.country as string | undefined));
+      const resolvedRole = String(jobTitle || jda.jobTitle || rd?.basics?.title || '');
+      const rawCo = String(companyName || jda.companyName || '').trim();
+      const resolvedCompany = /^(company|target company|unspecified)$/i.test(rawCo) ? '' : rawCo;
       const { blob, fileName } = await resumesApi.renderPdf({
-        resumeData: result.resumeData as Record<string, any>,
+        resumeData: rd,
         targetCountry: resolvedCountry,
         pageBudget,
+        role: resolvedRole,
+        companyName: resolvedCompany,
+        fileName: buildResumePdfFilename({
+          candidateName: rd?.basics?.name || 'Ashish Kumar Singh',
+          role: resolvedRole,
+          company: resolvedCompany,
+        }),
         jobId: initialJobId || undefined,
       });
       triggerBlobDownload(blob, fileName);
@@ -424,16 +449,22 @@ export function GenerateResumeModal({
     setTimeout(() => setAddFeedback(null), 5000);
   };
 
-  // Sync props into state whenever the modal opens or initial values update.
+  // Sync props into state cleanly whenever the modal opens (clearing any previous company/title leaks).
   useEffect(() => {
     if (isOpen) {
-      if (initialJobDescription) setJd(initialJobDescription);
-      if (initialJobTitle) setJobTitle(initialJobTitle);
-      if (initialCompanyName) setCompanyName(initialCompanyName);
+      setJd(initialJobDescription || '');
+      setJobTitle(initialJobTitle || '');
+      setCompanyName(
+        initialCompanyName && !/^(company|target company)$/i.test(initialCompanyName.trim())
+          ? initialCompanyName
+          : '',
+      );
+      setTargetCountry('auto');
       // Reset all generation state on re-open
       setPhase('idle');
       setResult(null);
       setError('');
+      setFitCheckBlocked(null);
       setImproving(false);
       setPrevAtsScore(undefined);
       setPrevBreakdown(undefined);
@@ -449,12 +480,14 @@ export function GenerateResumeModal({
     }
   }, [isOpen, initialJobDescription, initialJobTitle, initialCompanyName]);
 
-  const startGeneration = useCallback(async () => {
+  const startGeneration = useCallback(async (forceGenerate: boolean = false) => {
+    const shouldForce = forceGenerate === true;
     if (!jd.trim()) {
       setError('Please paste a job description.');
       return;
     }
     setError('');
+    setFitCheckBlocked(null);
     setResult(null);
     setImproved(false);
     setPrevAtsScore(undefined);
@@ -478,6 +511,31 @@ export function GenerateResumeModal({
     setPhase('analyzing_jd');
 
     try {
+      const gateRes = await aiApi.tailorResumeGate({
+        jobDescription: jd,
+        jobTitle: jobTitle || undefined,
+        companyName: companyName || undefined,
+        targetCountry: targetCountry === 'auto' ? undefined : targetCountry,
+        pageBudget,
+        forceGenerate: shouldForce,
+      });
+
+      if (!shouldForce && (gateRes.fitCheckFailed || gateRes.eligibilityStatus === 'REJECTED' || gateRes.status === 422)) {
+        clearInterval(phaseInterval);
+        const fc = gateRes.fitCheck || (gateRes.data as any)?.fitCheck || null;
+        if (fc) {
+          setFitCheckBlocked(fc);
+        }
+        setError(
+          gateRes.reason ||
+            gateRes.error ||
+            fc?.mismatchReport?.headline ||
+            'Pre-generation fit-check gate halted generation.',
+        );
+        setPhase('error');
+        return;
+      }
+
       const res = await aiApi.generateResume({
         jobDescription: jd,
         jobTitle: jobTitle || undefined,
@@ -485,13 +543,19 @@ export function GenerateResumeModal({
         strategy: strategy === 'auto' ? undefined : strategy,
         targetCountry: targetCountry === 'auto' ? undefined : targetCountry,
         pageBudget,
+        forceGenerate: shouldForce,
       });
 
       clearInterval(phaseInterval);
 
-      if (res.success && res.data) {
+      if (res.success && res.data && !(res.data as any).blocked) {
         setResult(res.data as unknown as GenerateResult);
         setPhase('complete');
+      } else if (res.fitCheckFailed || (res.data as any)?.fitCheck) {
+        const fc = res.fitCheck || (res.data as any)?.fitCheck;
+        setFitCheckBlocked(fc);
+        setError(res.error || fc?.mismatchReport?.headline || 'Pre-generation fit-check gate halted generation.');
+        setPhase('error');
       } else {
         setError(res.error || 'Generation failed. Please try again.');
         setPhase('error');
@@ -713,8 +777,8 @@ export function GenerateResumeModal({
                 {/* Strategy Selection */}
                 <div>
                   <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Resume Strategy</label>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                    {(['auto', 'A', 'B', 'C', 'D', 'E'] as const).map((s) => (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+                    {(['auto', 'A', 'B', 'C', 'D', 'E', 'F'] as const).map((s) => (
                       <button
                         key={s}
                         onClick={() => setStrategy(s)}
@@ -763,7 +827,7 @@ export function GenerateResumeModal({
                             key={code}
                             type="button"
                             onClick={() => setTargetCountry(code)}
-                            title={`${prof.countryName} (${prof.pageSize}) - ${prof.visaHeaderBadge}`}
+                            title={`${prof.countryName} (${prof.pageSize})${prof.visaHeaderBadge ? ` - ${prof.visaHeaderBadge}` : ''}`}
                             className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
                               targetCountry === code
                                 ? 'border-slate-900 bg-slate-900 text-white'
@@ -851,18 +915,71 @@ export function GenerateResumeModal({
             </div>
           )}
 
-          {/* ─── ERROR PHASE ─── */}
+          {/* ─── ERROR / FIT-CHECK GATE STOP PHASE ─── */}
           {phase === 'error' && (
-            <div className="text-center py-12 space-y-4">
-              <AlertCircle className="w-12 h-12 text-red-400 mx-auto" />
-              <h3 className="text-lg font-bold text-gray-900">Generation Failed</h3>
-              <p className="text-sm text-gray-500">{error || 'Something went wrong. Please try again.'}</p>
-              <button
-                onClick={() => { setPhase('idle'); setError(''); }}
-                className="px-5 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
-              >
-                Try Again
-              </button>
+            <div className="py-8 space-y-5 max-w-xl mx-auto">
+              {fitCheckBlocked ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 text-left space-y-4">
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="w-6 h-6 text-amber-600 flex-shrink-0 mt-0.5" />
+                    <div>
+                      <h3 className="text-base font-bold text-amber-950">
+                        {fitCheckBlocked.mismatchReport?.headline || 'Pre-Generation Fit-Check Gate Stopped'}
+                      </h3>
+                      <p className="text-xs text-amber-800 mt-1">
+                        Core stack overlap: <span className="font-bold">{fitCheckBlocked.stackOverlapPercent}%</span> (minimum required: {fitCheckBlocked.thresholdPercent}%)
+                        {fitCheckBlocked.unrelatedDisciplineDetected ? ` · Unrelated discipline: ${fitCheckBlocked.unrelatedDisciplineDetected}` : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  {fitCheckBlocked.mismatchReport?.reasons && fitCheckBlocked.mismatchReport.reasons.length > 0 && (
+                    <ul className="space-y-1.5 text-xs text-amber-900 list-disc pl-5">
+                      {fitCheckBlocked.mismatchReport.reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="bg-white/80 border border-amber-200 rounded-lg p-3">
+                      <div className="font-semibold text-gray-700 mb-1">Matched Core Skills ({fitCheckBlocked.matchedCoreSkills.length})</div>
+                      <div className="text-emerald-700">{fitCheckBlocked.matchedCoreSkills.join(', ') || 'None'}</div>
+                    </div>
+                    <div className="bg-white/80 border border-amber-200 rounded-lg p-3">
+                      <div className="font-semibold text-gray-700 mb-1">Missing Core Stack ({fitCheckBlocked.missingCoreSkills.length})</div>
+                      <div className="text-red-700">{fitCheckBlocked.missingCoreSkills.join(', ') || 'None'}</div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                    <button
+                      onClick={() => { setPhase('idle'); setError(''); setFitCheckBlocked(null); }}
+                      className="px-4 py-2 bg-white border border-gray-300 text-gray-700 rounded-lg text-xs font-semibold hover:bg-gray-50 transition-colors"
+                    >
+                      Edit Job Description
+                    </button>
+                    <button
+                      onClick={() => startGeneration(true)}
+                      className="px-4 py-2 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700 transition-colors"
+                    >
+                      Force Generate Anyway
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-center space-y-4 py-4">
+                  <AlertCircle className="w-12 h-12 text-red-400 mx-auto" />
+                  <h3 className="text-lg font-bold text-gray-900">Generation Failed</h3>
+                  <p className="text-sm text-gray-500">{error || 'Something went wrong. Please try again.'}</p>
+                  <button
+                    onClick={() => { setPhase('idle'); setError(''); }}
+                    className="px-5 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
+                  >
+                    Try Again
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1304,7 +1421,7 @@ export function GenerateResumeModal({
                 Cancel
               </button>
               <button
-                onClick={startGeneration}
+                onClick={() => startGeneration(false)}
                 disabled={!jd.trim()}
                 className="inline-flex items-center gap-2 px-6 py-2.5 bg-gradient-to-r from-primary-600 to-indigo-600 hover:from-primary-700 hover:to-indigo-700 text-white font-bold text-sm rounded-lg shadow-md hover:shadow-lg transition-all transform hover:-translate-y-0.5 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
               >

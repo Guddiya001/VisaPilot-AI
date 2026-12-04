@@ -1,3 +1,4 @@
+import { classifyVisaAndIndiaEligibility } from '@visapilot/shared';
 import {
   NON_TECHNICAL_TITLES,
   buildSafeTermRegex,
@@ -316,7 +317,25 @@ export function classifySponsorshipTwoTier(
     ? rawText.replace(FALSE_POSITIVE_SPONSORSHIP_REGEX, ' ')
     : rawText;
 
-  // ── Step 1: Scoped Negative Refusal Check (highest precedence) ───────────
+  // ── Step 1: Scoped Negative Refusal & Timezone-Lock Check (highest precedence) ──
+  const sharedEligibility = classifyVisaAndIndiaEligibility(job);
+  if (sharedEligibility.status === 'REJECTED') {
+    return {
+      category: 'NOT_SPONSORED',
+      tier: 'TIER_1_EXPLICIT',
+      sponsorsVisa: false,
+      relocationSupport: false,
+      confidence: 0.92,
+      matchedSchemes: [],
+      primaryScheme: null,
+      evidence: [
+        sharedEligibility.blockingReason ||
+          sharedEligibility.sponsorshipEvidence ||
+          'Explicit no sponsorship or timezone-locked restriction',
+      ],
+    };
+  }
+
   if (NEGATIVE_QUICK_SCAN.test(cleanedText)) {
     for (const { regex, reason } of NEGATIVE_REFUSAL_PATTERNS) {
       const match = cleanedText.match(regex);

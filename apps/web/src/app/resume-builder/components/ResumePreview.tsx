@@ -1,6 +1,11 @@
 'use client';
 
 import React from 'react';
+import {
+  fixAiOcrArtifacts,
+  normalizeDateRangePeriod,
+  sanitizeHumanResumeText,
+} from '@visapilot/shared';
 import { useResume } from '../context';
 import { ResumeData } from '../types';
 import { getResumeLocaleProfile, getPageBudgetProfile } from '../locales/resume_locales';
@@ -8,40 +13,14 @@ import '../resume-preview.css';
 
 function cleanRenderText(input: string): string {
   if (!input) return '';
-  let clean = String(input)
-    .replace(/[\uFFFD\u200B-\u200F\uFEFF\u00AD]/g, '')
-    .replace(/\$\$([^\n$]+?)\$\$/g, '$1')
-    .replace(/\$(?!\d)([^\$\n]{1,64}?)\$/g, (full, inner: string) => {
-      const trimmed = inner.trim();
-      if (!trimmed || /^\d+(?:[.,]\d+)?\s*[kKmMbB+]?$/.test(trimmed)) return full;
-      return trimmed;
-    })
-    .replace(/\\textbf\{([^}]*)\}/g, '$1')
-    .replace(/\\textit\{([^}]*)\}/g, '$1')
-    .replace(/\\texttt\{([^}]*)\}/g, '$1')
-    .replace(/\b(Open|Gen|Agentic|Azure|Core)Al\b/g, '$1AI')
-    .replace(/\bAl\s*\/\s*ML\b/g, 'AI/ML')
-    .replace(/\bML\s*\/\s*Al\b/g, 'ML/AI')
-    .replace(
-      /\b(Senior|Staff|Principal|Lead|Generative|Applied|Conversational|Enterprise|Azure)\s+Al\b/g,
-      '$1 AI',
-    )
-    .replace(
-      /\bAl(?=\s+(?:Engineer|Engineering|Platform|Agents?|Systems?|Models?|Search|Workflows?|Driven|Powered|Native|Tools?|Services?|Solutions?)\b)/g,
-      'AI',
-    )
-    .replace(/\bAl-(native|powered|driven|assisted|first|based)\b/g, 'AI-$1')
+  const cleaned = sanitizeHumanResumeText(fixAiOcrArtifacts(String(input)))
     .replace(/\(6294\)/g, '(62 to 94)')
     .replace(/\b6294\b/g, '62 to 94')
     .replace(
       /(\b[Ff]rom\s+)?(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)\s*(?:->|-->|=>|==>|~>|→|➔|➜|➝|➞|➡|🡒|⟶|⟹|⇒|⇨|►|▶|❯|›)\s*(\d+(?:\.\d+)?(?:%|ms|s|k|K|M|B|x|GB|MB|KB)?)/g,
       (_m, fromPrefix, p1, p2) => (fromPrefix ? `${fromPrefix.trim()} ${p1} to ${p2}` : `${p1} to ${p2}`),
-    )
-    .replace(/[“”«»„‟❝❞]/g, '"')
-    .replace(/[‘’‚‛❛❜ʻʼ´′‵]/g, "'")
-    .replace(/[—–―‒]/g, '-');
-
-  return clean.replace(/[ \t]{2,}/g, ' ').trim();
+    );
+  return cleaned.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
 export function ResumePreview() {
@@ -132,7 +111,7 @@ export function ResumePreview() {
                       )}
                       {exp.location && exp.period && <span className="rp-sep">|</span>}
                       {exp.period && (
-                        <span className="rp-role-date">{cleanRenderText(exp.period)}</span>
+                        <span className="rp-role-date">{normalizeDateRangePeriod(exp.period, 'en-dash')}</span>
                       )}
                     </div>
                   </header>
@@ -197,7 +176,7 @@ export function ResumePreview() {
                       )}
                       {edu.location && edu.year && <span className="rp-sep">|</span>}
                       {edu.year && (
-                        <span className="rp-role-date">{cleanRenderText(edu.year)}</span>
+                        <span className="rp-role-date">{normalizeDateRangePeriod(edu.year, 'en-dash')}</span>
                       )}
                     </div>
                   </header>
@@ -294,7 +273,7 @@ export function generatePrintHTML(data: ResumeData): string {
       parts.push('<div class="rp-role-meta">');
       if (exp.location) parts.push('<span class="rp-role-location">' + esc(exp.location) + '</span>');
       if (exp.location && exp.period) parts.push('<span class="rp-sep">|</span>');
-      if (exp.period) parts.push('<span class="rp-role-date">' + esc(exp.period) + '</span>');
+      if (exp.period) parts.push('<span class="rp-role-date">' + esc(normalizeDateRangePeriod(exp.period, 'en-dash')) + '</span>');
       parts.push('</div>');
       parts.push('</header>');
       if (exp.bullets.length > 0) {
@@ -343,7 +322,7 @@ export function generatePrintHTML(data: ResumeData): string {
       parts.push('<div class="rp-role-meta">');
       if (edu.location) parts.push('<span class="rp-role-location">' + esc(edu.location) + '</span>');
       if (edu.location && edu.year) parts.push('<span class="rp-sep">|</span>');
-      if (edu.year) parts.push('<span class="rp-role-date">' + esc(edu.year) + '</span>');
+      if (edu.year) parts.push('<span class="rp-role-date">' + esc(normalizeDateRangePeriod(edu.year, 'en-dash')) + '</span>');
       parts.push('</div></header></article>');
     }
     parts.push('</section>');

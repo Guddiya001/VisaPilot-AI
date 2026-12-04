@@ -4,6 +4,7 @@ import { ResumeData } from '../types';
 import { generatePrintHTML } from './ResumePreview';
 import {
   buildPrintableResumeCss,
+  buildResumePdfFilename,
   getPageBudgetProfile,
   getResumeLocaleProfile,
 } from '../locales/resume_locales';
@@ -17,6 +18,13 @@ export interface JobInfo {
 }
 
 function buildDocTitle(data: ResumeData, jobInfo: JobInfo | null | undefined, suffix: 'Resume' | 'Cover_Letter'): string {
+  if (suffix === 'Resume') {
+    return buildResumePdfFilename({
+      candidateName: data.basics.name || 'Ashish Kumar Singh',
+      role: jobInfo?.title || data.basics.title,
+      company: jobInfo?.company,
+    }).replace(/\.pdf$/i, '');
+  }
   const sanitize = (str: string) => str.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '');
   const candidateName = sanitize(data.basics.name) || 'Ashish_Kumar_Singh';
   const roleName = sanitize(jobInfo?.title || data.basics.title.split('|')[0].trim() || 'Software_Engineer');

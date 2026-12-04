@@ -45,6 +45,13 @@ export {
   sanitizeResumeBullets,
   stripLatexMarkup,
   fixAiOcrArtifacts,
+  isBannedSkillTag,
+  cleanSkillTag,
+  deduplicateSkillTags,
+  cleanGenericSummaryFiller,
+  isNearDuplicateSentence,
+  deduplicateTextItems,
 } from './utils/resume-sanitizer';
 export * from './utils/validator';
+export * from './utils/fit-check';
 

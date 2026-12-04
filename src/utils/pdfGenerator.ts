@@ -265,6 +265,7 @@ export class ResumePdfDocument {
     // Font F1 (Helvetica Regular)
     const fontRegularIndex = 3 + totalPages * 2;
     const fontBoldIndex = fontRegularIndex + 1;
+    const fontCmapIndex = fontBoldIndex + 1;
 
     // Objects for each Page (Page object + Content stream)
     for (let i = 0; i < totalPages; i++) {
@@ -284,14 +285,39 @@ export class ResumePdfDocument {
       );
     }
 
+    const toUnicodeCmapStream = [
+      '/CIDInit /ProcSet findresource begin',
+      '12 dict begin',
+      'begincmap',
+      '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+      '/CMapName /Adobe-Identity-UCS def',
+      '/CMapType 2 def',
+      '1 begincodespacerange',
+      '<20> <7E>',
+      'endcodespacerange',
+      '1 beginbfrange',
+      '<20> <7E> <0020>',
+      'endbfrange',
+      'endcmap',
+      'CMapName currentdict /CMap defineresource pop',
+      'end',
+      'end',
+    ].join('\n');
+    const cmapLength = Buffer.byteLength(toUnicodeCmapStream, 'ascii');
+
     // Font F1
     objects.push(
-      `${fontRegularIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /StandardEncoding\n>>\nendobj`
+      `${fontRegularIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica\n  /Encoding /WinAnsiEncoding\n  /ToUnicode ${fontCmapIndex} 0 R\n>>\nendobj`
     );
 
     // Font F2
     objects.push(
-      `${fontBoldIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica-Bold\n  /Encoding /StandardEncoding\n>>\nendobj`
+      `${fontBoldIndex} 0 obj\n<<\n  /Type /Font\n  /Subtype /Type1\n  /BaseFont /Helvetica-Bold\n  /Encoding /WinAnsiEncoding\n  /ToUnicode ${fontCmapIndex} 0 R\n>>\nendobj`
+    );
+
+    // Shared ToUnicode CMap
+    objects.push(
+      `${fontCmapIndex} 0 obj\n<<\n  /Length ${cmapLength}\n>>\nstream\n${toUnicodeCmapStream}\nendstream\nendobj`
     );
 
     // Assemble PDF
